@@ -1,4 +1,4 @@
--- Zaibeocuto x Traianimeirl HUB | Unified Build v5.79 (Fix Auto Sea 2 Resume at Elite Pirate: SecondSeaProgression & QuestProgression = Unlocked Sea 2)
+-- Zaibeocuto x Traianimeirl HUB | Unified Build v5.81 (Auto Quest Fix: Skip Summon-Only Bosses The Ice King/Crimson Demon + Missing Boss Auto-Fallback)
 local function _vn(s)
 	return (string.gsub(s, "~(%x%x)", function(h)
 		return string.char(tonumber(h, 16))
@@ -2460,10 +2460,23 @@ function QuestManager.GetPlayerLevel(player)
 	return state.LastKnownLevel
 end
 
+-- Bosses that NEVER spawn naturally (require dropping Ice/Magma Crystal & summoning at NPC)
+local function isSummonOnlyQuest(questName, mobName)
+	local combined = string.lower(tostring(questName or "") .. " " .. tostring(mobName or ""))
+	if combined == " " then
+		return false
+	end
+	return string.find(combined, "ice king", 1, true) ~= nil
+		or string.find(combined, "crimson demon", 1, true) ~= nil
+end
+
 local function isNonMobQuest(questName, mobName)
 	local qLow = string.lower(tostring(questName or ""))
 	local mLow = string.lower(tostring(mobName or ""))
 	if qLow == "" or mLow == "" then
+		return true
+	end
+	if isSummonOnlyQuest(qLow, mLow) then
 		return true
 	end
 	if string.find(qLow, "find ", 1, true)
@@ -2904,6 +2917,45 @@ function QuestManager.TriggerTakeAsync(player, candidate)
 	end)
 end
 
+function QuestManager.BlacklistActiveBoss(player, mobName, durationSec)
+	local state = QuestManager.State
+	local untilAt = os.clock() + (durationSec or 60)
+	local targetClean = string.lower(string.gsub(tostring(mobName or ""), "%s*%[.-%]", ""))
+	targetClean = string.gsub(targetClean, "^%s*(.-)%s*$", "%1")
+	local added = false
+
+	if state.CurrentQuest and state.CurrentQuest.QuestName then
+		state.Blacklist[state.CurrentQuest.QuestName] = untilAt
+		added = true
+	end
+	if state.LastTakenQuest and state.LastTakenQuest.QuestName and state.LastTakenQuest.IsBoss then
+		local lastClean = string.lower(string.gsub(tostring(state.LastTakenQuest.MobName or ""), "%s*%[.-%]", ""))
+		lastClean = string.gsub(lastClean, "^%s*(.-)%s*$", "%1")
+		if targetClean == "" or lastClean == targetClean then
+			state.Blacklist[state.LastTakenQuest.QuestName] = untilAt
+			added = true
+		end
+	end
+	if targetClean ~= "" then
+		for _, rec in ipairs(state.Records) do
+			if rec.IsBoss then
+				local rClean = string.lower(string.gsub(tostring(rec.MobName or ""), "%s*%[.-%]", ""))
+				rClean = string.gsub(rClean, "^%s*(.-)%s*$", "%1")
+				if rClean == targetClean then
+					state.Blacklist[rec.QuestName] = untilAt
+					added = true
+				end
+			end
+		end
+	end
+
+	state.CurrentQuest = nil
+	state.ActiveIsBoss = false
+	state.TargetMobName = nil
+	QuestManager.AbandonActiveQuest(player)
+	return added
+end
+
 function QuestManager.Step(player, root, autoAbandonOutdated, nav)
 	local state = QuestManager.State
 	local now = os.clock()
@@ -2926,7 +2978,11 @@ function QuestManager.Step(player, root, autoAbandonOutdated, nav)
 		state.ActiveBoardLevel = boardLvl or (matched and tonumber(string.match(tostring(matched.MobName or ""), "%[%D*(%d+)%D*%]"))) or activeLvl
 
 		local isOutdated = false
-		if autoAbandonOutdated and bestCandidate and activeLvl then
+		if isSummonOnlyQuest(activeBoardText, matched and matched.MobName or "") then
+			isOutdated = true
+		elseif matched and state.Blacklist[matched.QuestName] and now < state.Blacklist[matched.QuestName] then
+			isOutdated = true
+		elseif autoAbandonOutdated and bestCandidate and activeLvl then
 			if activeLvl < bestCandidate.Level then
 				isOutdated = true
 			end
@@ -3898,7 +3954,7 @@ local BOSS_IGNORED_FOLDERS = {
 
 local HOP_VISITED_FILE = "ZxT_VisitedServers_v1.json"
 local HOP_RESUME_FILE = "ZxT_BossHopState_v1.json"
-local HOP_DEFAULT_RELOAD_URL = "https://raw.githubusercontent.com/anhmeke29-glitch/Script-ZxT/refs/heads/main/ZxT_HUB_obf.lua"
+local HOP_DEFAULT_RELOAD_URL = "https://raw.githubusercontent.com/anhmeke29-glitch/ZxT-Pro/refs/heads/main/ZxT_HUB.lua"
 
 local BossController = {
 	Config = {
@@ -8406,7 +8462,7 @@ function SettingsManager.Save(nav)
 	end
 
 	local payload = {
-		Version = 579,
+		Version = 581,
 		RaidDifficulty = RaidController.Config.Difficulty,
 		RaidSafeMode = RaidController.Config.SafeLeechMode == true,
 		RaidSafeHeight = RaidController.Config.SafeHeight,
@@ -8536,8 +8592,9 @@ end
 -- MODULE 8: NavController
 -- ============================================================================
 local MINI_ICON_ASSET = "" --  trng  dng nh GitHub; in rbxassetid://... nu dng nh Roblox
-local MINI_ICON_URL = "https://raw.githubusercontent.com/anhmeke29-glitch/Script-ZxT/main/ZxT_MiniIcon.jpg"
-local MINI_ICON_FILE = "ZxT_MiniIcon_v1.jpg"
+local MINI_ICON_URL = "https://raw.githubusercontent.com/anhmeke29-glitch/ZxT-Pro/main/ZxT_MiniIcon.jpg"
+local MINI_ICON_FALLBACK_URL = "https://raw.githubusercontent.com/anhmeke29-glitch/Script-ZxT/main/ZxT_MiniIcon.jpg"
+local MINI_ICON_FILE = "ZxT_MiniIcon_v2.jpg"
 local LED_SPEED = 140 -- Tc  xoay c nh (/giy)
 local LED_STEP = 0.03 -- Nhp cp nht c nh (~33 FPS) cho nh my
 
@@ -9835,16 +9892,60 @@ function NavController:AddStepper(parent, text, order, key, step, minValue, maxV
 	return row
 end
 
+local function isValidImageBytes(data)
+	if type(data) ~= "string" or #data < 200 then
+		return false
+	end
+	local b1, b2, b3, b4 = string.byte(data, 1, 4)
+	if not b1 or not b2 then
+		return false
+	end
+	-- JPEG (FF D8)
+	if b1 == 0xFF and b2 == 0xD8 then
+		return true
+	end
+	-- PNG (89 50 4E 47)
+	if b1 == 0x89 and b2 == 0x50 and b3 == 0x4E and b4 == 0x47 then
+		return true
+	end
+	-- GIF (47 49 46 38) or WEBP/RIFF (52 49 46 46)
+	if (b1 == 0x47 and b2 == 0x49 and b3 == 0x46 and b4 == 0x38)
+		or (b1 == 0x52 and b2 == 0x49 and b3 == 0x46 and b4 == 0x46)
+	then
+		return true
+	end
+	return false
+end
+
+local function fetchIconBytes(url)
+	if type(url) ~= "string" or url == "" then
+		return nil
+	end
+	local reqFn = (type(request) == "function" and request)
+		or (type(http_request) == "function" and http_request)
+		or (type(http) == "table" and type(http.request) == "function" and http.request)
+	if reqFn then
+		local okReq, res = pcall(reqFn, { Url = url, Method = "GET" })
+		if okReq and type(res) == "table" and (res.StatusCode == nil or res.StatusCode == 200) and isValidImageBytes(res.Body) then
+			return res.Body
+		end
+	end
+	local okGet, body = pcall(function()
+		return game:HttpGet(url)
+	end)
+	if okGet and isValidImageBytes(body) then
+		return body
+	end
+	return nil
+end
+
 function NavController:ResolveMiniIcon()
 	if type(MINI_ICON_ASSET) == "string" and MINI_ICON_ASSET ~= "" then
 		if string.find(MINI_ICON_ASSET, "rbxassetid://", 1, true) then
 			return MINI_ICON_ASSET
 		end
-		return "rbxassetid://" .. string.gsub(MINI_ICON_ASSET, "%D+", "")
-	end
-
-	if type(MINI_ICON_URL) ~= "string" or MINI_ICON_URL == "" then
-		return nil
+		local digits = string.gsub(MINI_ICON_ASSET, "%D+", "")
+		return "rbxassetid://" .. digits
 	end
 
 	local getAsset = (type(getcustomasset) == "function" and getcustomasset)
@@ -9854,9 +9955,18 @@ function NavController:ResolveMiniIcon()
 	end
 
 	local ok, result = pcall(function()
-		if not isfile(MINI_ICON_FILE) then
-			local data = game:HttpGet(MINI_ICON_URL)
-			if type(data) ~= "string" or #data < 100 then
+		local hasValidCache = false
+		if isfile(MINI_ICON_FILE) then
+			if type(readfile) == "function" then
+				local okR, cached = pcall(readfile, MINI_ICON_FILE)
+				hasValidCache = okR and isValidImageBytes(cached)
+			else
+				hasValidCache = true
+			end
+		end
+		if not hasValidCache then
+			local data = fetchIconBytes(MINI_ICON_URL) or fetchIconBytes(MINI_ICON_FALLBACK_URL)
+			if not data then
 				return nil
 			end
 			writefile(MINI_ICON_FILE, data)
@@ -9970,7 +10080,7 @@ function NavController:BuildUI()
 		Size = UDim2.new(1, -85, 1, 0),
 		Position = UDim2.fromOffset(10, 0),
 		BackgroundTransparency = 1,
-		Text = "ZAIBEOCUTO x TRAIANIMEIRL v5.79",
+		Text = "ZAIBEOCUTO x TRAIANIMEIRL v5.81",
 		TextColor3 = Color3.fromRGB(235, 180, 50),
 		TextSize = 12,
 		TextTruncate = Enum.TextTruncate.AtEnd,
@@ -10691,6 +10801,22 @@ function NavController:OnHeartbeat(dt)
 		end
 
 		if config.AutoQuestFarm then
+			local waitElapsed = (state.NoMobSince > 0) and (now - state.NoMobSince) or 0
+			local isBossQuest = QuestManager.State.ActiveIsBoss == true
+			if isBossQuest and not TeleportManager.State.Active then
+				-- Unsummoned/unfindable boss (no spawn point) -> skip after 8s; dead boss waiting respawn -> skip after 25s
+				local bossTimeout = (state.LastMobPos == nil) and 8 or 25
+				if waitElapsed >= bossTimeout then
+					local banSec = (state.LastMobPos == nil) and 90 or 60
+					QuestManager.BlacklistActiveBoss(self.LocalPlayer, desiredMobName, banSec)
+					state.NoMobSince = 0
+					state.LastMobPos = nil
+					state.LastMobName = ""
+					state.LastFarmCFrame = nil
+					QuestManager.State.Stage = "SkipMissingBoss"
+					return
+				end
+			end
 			QuestManager.State.Stage = "HoverWaitRespawn"
 		end
 
