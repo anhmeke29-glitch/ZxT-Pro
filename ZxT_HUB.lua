@@ -1,4 +1,4 @@
--- Zaibeocuto x Traianimeirl HUB | Unified Build v5.81 (Auto Quest Fix: Skip Summon-Only Bosses The Ice King/Crimson Demon + Missing Boss Auto-Fallback)
+-- Zaibeocuto x Traianimeirl HUB | Unified Build v5.83 (CRITICAL FIX: Random 0-Mob Freeze from Non-Transitive table.sort & Safe Instance ID)
 local function _vn(s)
 	return (string.gsub(s, "~(%x%x)", function(h)
 		return string.char(tonumber(h, 16))
@@ -230,7 +230,23 @@ local function trimStr(s)
 end
 
 local function normalizeKey(s)
-	return string.lower(string.gsub(tostring(s or ""), "[%s_%-%p]+", ""))
+	local cleaned = string.gsub(tostring(s or ""), "[%s_%-%p]+", "")
+	return string.lower(cleaned)
+end
+
+local _instIdMap = setmetatable({}, { __mode = "k" })
+local _instIdSeq = 0
+local function safeInstanceId(inst)
+	if inst == nil then
+		return 0
+	end
+	local id = _instIdMap[inst]
+	if not id then
+		_instIdSeq = _instIdSeq + 1
+		id = _instIdSeq
+		_instIdMap[inst] = id
+	end
+	return id
 end
 
 local function matchesAny(text, patterns)
@@ -2575,10 +2591,13 @@ function QuestManager.GetNpcCFrame(npc)
 	if not npc then
 		return nil
 	end
-	if npc.Root and npc.Root.Parent then
+	if npc.Root and npc.Root.Parent and npc.Root:IsA("BasePart") then
 		return npc.Root.CFrame
 	end
 	if npc.Model and npc.Model.Parent then
+		if npc.Model:IsA("BasePart") then
+			return npc.Model.CFrame
+		end
 		local ok, cf = pcall(npc.Model.GetPivot, npc.Model)
 		if ok and typeof(cf) == "CFrame" and cf.Position.Magnitude > 5 then
 			return cf
@@ -2596,23 +2615,56 @@ function QuestManager.ScanNpcs()
 
 	local list = {}
 	local seenNames = {}
+	local function extractNpcLevel(obj)
+		local lvl = tonumber(obj:GetAttribute("LevelMin"))
+			or tonumber(obj:GetAttribute("Level"))
+			or tonumber(obj:GetAttribute("Lvl"))
+			or tonumber(string.match(obj.Name, "(%d+)"))
+		if not lvl then
+			for _, vn in ipairs({ "Level", "Lvl", "LevelMin", "LevelRequire" }) do
+				local vObj = obj:FindFirstChild(vn)
+				if vObj and vObj:IsA("ValueBase") then
+					local n = tonumber(vObj.Value)
+					if n and n > 0 then
+						lvl = n
+						break
+					end
+				end
+			end
+		end
+		return lvl or 0
+	end
+
 	local function checkNpcObj(obj)
-		if obj:IsA("Model") then
+		if obj:IsA("BasePart") or obj:IsA("Model") then
 			local low = string.lower(obj.Name)
 			local isIgnored = string.find(low, "daily", 1, true) ~= nil or string.find(low, "find", 1, true) ~= nil
-			local isQuest = (not isIgnored) and (string.find(low, "quest", 1, true) ~= nil)
+			local hasQuestTag = string.find(low, "quest", 1, true) ~= nil
+				or string.match(low, "lvl%s*%d+") ~= nil
+				or string.match(low, "level%s*%d+") ~= nil
+			local isQuest = (not isIgnored) and hasQuestTag
 			if isQuest and not seenNames[obj.Name] then
-				local rootPart = obj:FindFirstChild("HumanoidRootPart") or obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart")
-				local cf = rootPart and rootPart.CFrame or nil
-				if not cf then
-					local ok, piv = pcall(obj.GetPivot, obj)
-					if ok and typeof(piv) == "CFrame" and piv.Position.Magnitude > 5 then
-						cf = piv
+				local rootPart = nil
+				local cf = nil
+				if obj:IsA("BasePart") then
+					rootPart = obj
+					if obj.Position.Magnitude > 5 then
+						cf = obj.CFrame
+					end
+				else
+					rootPart = obj:FindFirstChild("HumanoidRootPart") or obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart")
+					if rootPart and rootPart.Position.Magnitude > 5 then
+						cf = rootPart.CFrame
+					else
+						local ok, piv = pcall(obj.GetPivot, obj)
+						if ok and typeof(piv) == "CFrame" and piv.Position.Magnitude > 5 then
+							cf = piv
+						end
 					end
 				end
 				if cf then
 					seenNames[obj.Name] = true
-					local lvlMin = tonumber(obj:GetAttribute("LevelMin")) or tonumber(obj:GetAttribute("Level")) or tonumber(string.match(obj.Name, "(%d+)")) or 0
+					local lvlMin = extractNpcLevel(obj)
 					local lvlMax = tonumber(obj:GetAttribute("LevelMax")) or 99999
 					table.insert(list, {
 						Model = obj,
@@ -2640,7 +2692,7 @@ function QuestManager.ScanNpcs()
 			scannedAny = true
 			for _, obj in ipairs(container:GetChildren()) do
 				checkNpcObj(obj)
-				if obj:IsA("Folder") then
+				if obj:IsA("Folder") or obj:IsA("BasePart") or obj:IsA("Model") then
 					for _, sub in ipairs(obj:GetChildren()) do
 						checkNpcObj(sub)
 					end
@@ -3211,11 +3263,11 @@ function RaidController.DetectDungeonClearUI(player)
 	local rewardsLblVis = (rewardsLbl and rewardsLbl:IsA("TextLabel") and isGuiVisible(rewardsLbl))
 
 	if rewardCount > 0 then
-		local sig = clearGui:GetDebugId() .. "|" .. timeText
+		local sig = tostring(safeInstanceId(clearGui)) .. "|" .. timeText
 		return true, sig, true
 	end
 	if tpText ~= "" and (timeText ~= "" or rewardsLblVis) then
-		local sig = clearGui:GetDebugId() .. "|" .. timeText
+		local sig = tostring(safeInstanceId(clearGui)) .. "|" .. timeText
 		return true, sig, false
 	end
 	return false, nil, false
@@ -3404,7 +3456,7 @@ function RaidController.GetArenaMobs(nav, root)
 					Model = model,
 					Dist = dist,
 					Pos = mRoot.Position,
-					Id = model:GetDebugId(),
+					Id = safeInstanceId(model),
 				})
 			end
 		end
@@ -7545,7 +7597,7 @@ function Sea2Controller.GetFishmanMobs(nav, root)
 			Pos = mRoot.Position,
 			Dist = (mRoot.Position - root.Position).Magnitude,
 			Priority = prio,
-			Id = model:GetDebugId(),
+			Id = safeInstanceId(model),
 		})
 	end
 
@@ -8462,7 +8514,7 @@ function SettingsManager.Save(nav)
 	end
 
 	local payload = {
-		Version = 581,
+		Version = 583,
 		RaidDifficulty = RaidController.Config.Difficulty,
 		RaidSafeMode = RaidController.Config.SafeLeechMode == true,
 		RaidSafeHeight = RaidController.Config.SafeHeight,
@@ -8647,6 +8699,8 @@ local NavController = {
 		NoMobSince = 0,
 		TravelMobKey = "",
 		LastNpcSeekAt = -10,
+		WaitSpotIsNpc = false,
+		LastWaitRefineAt = -10,
 		Stopped = false,
 		RefreshFns = {},
 		LedGradients = {},
@@ -8734,11 +8788,16 @@ local function extractLevelTag(name)
 	return tonumber(num)
 end
 
+local function stripLeadingThe(cleanLow)
+	local res = string.gsub(tostring(cleanLow or ""), "^the%s+", "")
+	return res
+end
+
 function NavController:CollectMonsterModels()
 	local models = {}
 	local seen = {}
 	local function addFolders(container, depth)
-		if not container or not container.Parent or depth > 3 then
+		if not container or not container.Parent or depth > 4 then
 			return
 		end
 		for _, obj in ipairs(container:GetChildren()) do
@@ -8758,16 +8817,25 @@ function NavController:CollectMonsterModels()
 		folder = self:GetDefaultFolder()
 		self.Config.WorkspaceFolder = folder
 	end
-	local monsterRoot = workspace:FindFirstChild("Monster")
-	if monsterRoot then
-		addFolders(monsterRoot, 1)
+	local scannedRoots = {}
+	for _, rName in ipairs({ "Monster", "MOB", "Monsters", "Enemies" }) do
+		local r = workspace:FindFirstChild(rName)
+		if r and not scannedRoots[r] then
+			scannedRoots[r] = true
+			addFolders(r, 1)
+		end
 	end
-	local mobRoot = workspace:FindFirstChild("MOB")
-	if mobRoot and mobRoot ~= monsterRoot then
-		addFolders(mobRoot, 1)
-	end
-	if folder and folder.Parent and (not monsterRoot or not folder:IsDescendantOf(monsterRoot)) and (not mobRoot or not folder:IsDescendantOf(mobRoot)) then
-		addFolders(folder, 1)
+	if folder and folder.Parent and not scannedRoots[folder] then
+		local alreadyChild = false
+		for r in pairs(scannedRoots) do
+			if folder:IsDescendantOf(r) then
+				alreadyChild = true
+				break
+			end
+		end
+		if not alreadyChild then
+			addFolders(folder, 1)
+		end
 	end
 	return models
 end
@@ -8826,9 +8894,6 @@ function NavController:GetMatchingMobs(mobName, forceRefresh)
 		end
 	end
 
-	state.LastMobScan = now
-	state.CachedMobQuery = queryKey
-
 	local playerLvl = QuestManager.GetPlayerLevel(self.LocalPlayer)
 	local maxAllowedLvl = playerLvl + 60
 	local exactList = {}
@@ -8842,20 +8907,24 @@ function NavController:GetMatchingMobs(mobName, forceRefresh)
 			local dClean = (hum and type(hum.DisplayName) == "string" and hum.DisplayName ~= "")
 				and string.lower(stripLevelTag(hum.DisplayName))
 				or ""
-			local mobLvl = extractLevelTag(model.Name) or extractLevelTag(dClean) or tonumber(model:GetAttribute("Level"))
+			local mobLvl = extractLevelTag(model.Name) or (hum and extractLevelTag(hum.DisplayName)) or tonumber(model:GetAttribute("Level"))
 
 			local levelOk = (not self.Config.AutoQuestFarm) or (cleanTarget ~= "") or (mobLvl == nil) or (mobLvl <= maxAllowedLvl)
 
 			if levelOk then
+				local noTheTarget = stripLeadingThe(cleanTarget)
+				local noTheModel = stripLeadingThe(mClean)
+				local noTheDisp = stripLeadingThe(dClean)
 				local isExact = (exactLower ~= "" and mLow == exactLower)
 					or (cleanTarget ~= "" and (mClean == cleanTarget or dClean == cleanTarget))
+					or (noTheTarget ~= "" and (noTheModel == noTheTarget or (noTheDisp ~= "" and noTheDisp == noTheTarget)))
 					or (normTarget ~= "" and (normalizeKey(mClean) == normTarget or (dClean ~= "" and normalizeKey(dClean) == normTarget)))
 					or (not self.Config.AutoQuestFarm and exactLower == "" and cleanTarget == "")
 
 				if isExact then
 					local dist = (model.HumanoidRootPart.Position - root.Position).Magnitude
 					if self.Config.AutoQuestFarm or dist <= self.Config.MaxSearchRadius then
-						table.insert(exactList, { Model = model, Dist = dist })
+						table.insert(exactList, { Model = model, Dist = dist, Bucket = math.floor(dist * 0.5), Id = safeInstanceId(model) })
 					end
 				end
 			end
@@ -8869,15 +8938,17 @@ function NavController:GetMatchingMobs(mobName, forceRefresh)
 			local lvlFallback = {}
 			for _, model in ipairs(models) do
 				if self:IsValidNpc(model) then
-					local mobLvl = extractLevelTag(model.Name) or tonumber(model:GetAttribute("Level"))
+					local hum = model:FindFirstChildOfClass("Humanoid")
+					local mobLvl = extractLevelTag(model.Name) or (hum and extractLevelTag(hum.DisplayName)) or tonumber(model:GetAttribute("Level"))
 					if mobLvl == targetLvl then
 						local pName = model.Parent and string.lower(model.Parent.Name) or ""
 						local isBossFolder = (pName == "boss" or pName == "mob")
 						local dist = (model.HumanoidRootPart.Position - root.Position).Magnitude
+						local entry = { Model = model, Dist = dist, Bucket = math.floor(dist * 0.5), Id = safeInstanceId(model) }
 						if (wantBoss and isBossFolder) or (not wantBoss and not isBossFolder) then
-							table.insert(exactList, { Model = model, Dist = dist })
+							table.insert(exactList, entry)
 						elseif not wantBoss then
-							table.insert(lvlFallback, { Model = model, Dist = dist })
+							table.insert(lvlFallback, entry)
 						end
 					end
 				end
@@ -8889,12 +8960,14 @@ function NavController:GetMatchingMobs(mobName, forceRefresh)
 	end
 
 	table.sort(exactList, function(a, b)
-		if math.abs(a.Dist - b.Dist) < 2 then
-			return a.Model:GetDebugId() < b.Model:GetDebugId()
+		if a.Bucket ~= b.Bucket then
+			return a.Bucket < b.Bucket
 		end
-		return a.Dist < b.Dist
+		return a.Id < b.Id
 	end)
 
+	state.LastMobScan = now
+	state.CachedMobQuery = queryKey
 	state.CachedMobs = exactList
 	return exactList
 end
@@ -8938,70 +9011,119 @@ local SEA3_MOB_COORDS = {
 
 function NavController:FindStreamedOutMobCFrame(mobName)
 	local cleanTarget = string.lower(stripLevelTag(mobName))
+	local noTheTarget = stripLeadingThe(cleanTarget)
 	local normTarget = normalizeKey(cleanTarget)
 	local targetLvl = extractLevelTag(mobName) or QuestManager.State.ActiveBoardLevel
 	if cleanTarget == "" and not targetLvl then
 		return nil, nil
 	end
 
-	local function checkModel(model)
-		if not model or not model:IsA("Model") or model == self.LocalPlayer.Character then
+	local wantBoss = QuestManager.State.ActiveIsBoss == true
+	local bestLvlCf, bestLvlName, bestLvlScore = nil, nil, -1
+
+	local function getObjCFrame(obj)
+		if obj:IsA("BasePart") then
+			if obj.Position.Magnitude > 5 then
+				return CFrame.new(obj.Position)
+			end
 			return nil
 		end
-		local mClean = string.lower(stripLevelTag(model.Name))
-		local mobLvl = extractLevelTag(model.Name) or tonumber(model:GetAttribute("Level"))
-		local matched = (cleanTarget ~= "" and (mClean == cleanTarget or (normTarget ~= "" and normalizeKey(mClean) == normTarget)))
-			or (cleanTarget == "" and targetLvl ~= nil and mobLvl == targetLvl)
-		if not matched then
-			return nil
-		end
-		local hrp = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
-		if hrp and hrp:IsA("BasePart") then
+		local hrp = obj:FindFirstChild("HumanoidRootPart") or obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart")
+		if hrp and hrp:IsA("BasePart") and hrp.Position.Magnitude > 5 then
 			return CFrame.new(hrp.Position)
 		end
-		local ok, cf = pcall(model.GetPivot, model)
+		local ok, cf = pcall(obj.GetPivot, obj)
 		if ok and typeof(cf) == "CFrame" and cf.Position.Magnitude > 5 then
 			return CFrame.new(cf.Position)
 		end
 		return nil
 	end
 
-	-- 1. Qut Model qui  xa trong workspace.Monster / workspace.MOB (k c khi HumanoidRootPart cha stream ti)
+	local function inspectCandidate(obj)
+		if not obj or obj == self.LocalPlayer.Character then
+			return nil, nil
+		end
+		if not (obj:IsA("Model") or obj:IsA("BasePart")) then
+			return nil, nil
+		end
+		local mClean = string.lower(stripLevelTag(obj.Name))
+		local noTheModel = stripLeadingThe(mClean)
+		local hum = obj:IsA("Model") and obj:FindFirstChildOfClass("Humanoid") or nil
+		local dClean = (hum and type(hum.DisplayName) == "string" and hum.DisplayName ~= "")
+			and string.lower(stripLevelTag(hum.DisplayName))
+			or ""
+		local noTheDisp = stripLeadingThe(dClean)
+		local mobLvl = extractLevelTag(obj.Name) or (dClean ~= "" and extractLevelTag(hum.DisplayName)) or tonumber(obj:GetAttribute("Level"))
+
+		local exactName = (cleanTarget ~= "" and (mClean == cleanTarget or dClean == cleanTarget))
+			or (noTheTarget ~= "" and (noTheModel == noTheTarget or (noTheDisp ~= "" and noTheDisp == noTheTarget)))
+			or (normTarget ~= "" and (normalizeKey(mClean) == normTarget or (dClean ~= "" and normalizeKey(dClean) == normTarget)))
+
+		if exactName then
+			local cf = getObjCFrame(obj)
+			if cf then
+				return cf, obj.Name
+			end
+		end
+
+		if targetLvl and mobLvl == targetLvl then
+			local cf = getObjCFrame(obj)
+			if cf then
+				local pName = obj.Parent and string.lower(obj.Parent.Name) or ""
+				local isBossFolder = (pName == "boss")
+				local sc = ((wantBoss and isBossFolder) or (not wantBoss and not isBossFolder)) and 2 or 1
+				if sc > bestLvlScore then
+					bestLvlScore = sc
+					bestLvlCf = cf
+					bestLvlName = obj.Name
+				end
+			end
+		end
+		return nil, nil
+	end
+
+	-- 1. Live Workspace monsters first (even if HumanoidRootPart hasn't streamed in yet)
 	for _, model in ipairs(self:CollectMonsterModels()) do
-		local cf = checkModel(model)
+		local cf, nm = inspectCandidate(model)
 		if cf then
-			return cf, model.Name
+			return cf, nm
 		end
 	end
 
-	-- 2. Qut trong ReplicatedStorage.MOB / ReplicatedStorage.Monster (nu game ct qui  xa vo ReplicatedStorage)
-	local rsContainers = {}
-	for _, rName in ipairs({ "MOB", "Monster" }) do
-		local r = ReplicatedStorage:FindFirstChild(rName)
-		if r then table.insert(rsContainers, r) end
-	end
-	for _, container in ipairs(rsContainers) do
-		if container then
-			for _, obj in ipairs(container:GetChildren()) do
-				if obj:IsA("Model") then
-					local cf = checkModel(obj)
-					if cf then
-						return cf, obj.Name
-					end
-				elseif obj:IsA("Folder") then
-					for _, sub in ipairs(obj:GetChildren()) do
-						if sub:IsA("Model") then
-							local cf = checkModel(sub)
-							if cf then
-								return cf, sub.Name
-							end
-						end
-					end
+	-- 2. Deep scan ReplicatedStorage.MOB / Monster / Monsters / Enemies (up to depth 4)
+	local function scanRs(container, depth)
+		if not container or not container.Parent or depth > 4 then
+			return nil, nil
+		end
+		for _, obj in ipairs(container:GetChildren()) do
+			if obj:IsA("Model") or obj:IsA("BasePart") then
+				local cf, nm = inspectCandidate(obj)
+				if cf then
+					return cf, nm
 				end
+			elseif obj:IsA("Folder") then
+				local cf, nm = scanRs(obj, depth + 1)
+				if cf then
+					return cf, nm
+				end
+			end
+		end
+		return nil, nil
+	end
+
+	for _, rName in ipairs({ "MOB", "Monster", "Monsters", "Enemies" }) do
+		local r = ReplicatedStorage:FindFirstChild(rName)
+		if r then
+			local cf, nm = scanRs(r, 1)
+			if cf then
+				return cf, nm
 			end
 		end
 	end
 
+	if bestLvlCf then
+		return bestLvlCf, bestLvlName
+	end
 	return nil, nil
 end
 
@@ -9075,10 +9197,34 @@ function NavController:FindMobWaitCFrame(mobName, questRec, playerLevel)
 		or (questRec and questRec.Level)
 		or QuestManager.State.ActiveBoardLevel
 		or playerLevel
-	local npc = QuestManager.FindNpcForQuest(questRec, playerLevel)
+	local npc = QuestManager.FindNpcForQuest(questRec, targetLvl)
 	local npcCf = QuestManager.GetNpcCFrame(npc)
 	if npc and npcCf and targetLvl and math.abs(npc.Level - targetLvl) <= 25 then
-		return CFrame.new(npcCf.Position), npc.Name
+		return CFrame.new(npcCf.Position), npc.Name, true
+	end
+
+	-- 5b. Direct scan of workspace.AllNPC BaseParts/Models for exact targetLvl digits (e.g. QuestLvl3325)
+	if targetLvl and targetLvl > 0 then
+		local lvlTag = tostring(targetLvl)
+		local allNpc = workspace:FindFirstChild("AllNPC")
+		if allNpc then
+			for _, obj in ipairs(allNpc:GetChildren()) do
+				if string.find(obj.Name, lvlTag, 1, true) then
+					local cf = nil
+					if obj:IsA("BasePart") and obj.Position.Magnitude > 5 then
+						cf = obj.CFrame
+					elseif obj:IsA("Model") then
+						local ok, piv = pcall(obj.GetPivot, obj)
+						if ok and typeof(piv) == "CFrame" and piv.Position.Magnitude > 5 then
+							cf = piv
+						end
+					end
+					if cf then
+						return CFrame.new(cf.Position), obj.Name, true
+					end
+				end
+			end
+		end
 	end
 
 	-- 6. Fallback theo dao cua nhiem vu cung muc cap (giai quyet moi Boss 4375+ khong co trong bang toa do)
@@ -9127,9 +9273,9 @@ function NavController:FindMobWaitCFrame(mobName, questRec, playerLevel)
 
 	-- 7. Fallback cuoi cung: bay toi NPC Quest dung muc cap (chi nhan neu lech <= 75 cap)
 	if npcCf then
-		return CFrame.new(npcCf.Position), npc.Name
+		return CFrame.new(npcCf.Position), npc.Name, true
 	end
-	return nil, nil
+	return nil, nil, false
 end
 
 function NavController:DoesModelMatchQuest(model, desiredMobName)
@@ -9153,7 +9299,11 @@ function NavController:DoesModelMatchQuest(model, desiredMobName)
 		or ""
 
 	if cleanTarget ~= "" then
+		local noTheTarget = stripLeadingThe(cleanTarget)
 		if mClean == cleanTarget or dClean == cleanTarget then
+			return true
+		end
+		if noTheTarget ~= "" and (stripLeadingThe(mClean) == noTheTarget or (dClean ~= "" and stripLeadingThe(dClean) == noTheTarget)) then
 			return true
 		end
 		if normTarget ~= "" and (normalizeKey(mClean) == normTarget or (dClean ~= "" and normalizeKey(dClean) == normTarget)) then
@@ -9162,7 +9312,7 @@ function NavController:DoesModelMatchQuest(model, desiredMobName)
 	end
 
 	if targetLvl then
-		local mobLvl = extractLevelTag(model.Name) or tonumber(model:GetAttribute("Level"))
+		local mobLvl = extractLevelTag(model.Name) or (dClean ~= "" and extractLevelTag(hum.DisplayName)) or tonumber(model:GetAttribute("Level"))
 		if mobLvl == targetLvl then
 			local wantBoss = QuestManager.State.ActiveIsBoss == true
 			local pName = model.Parent and string.lower(model.Parent.Name) or ""
@@ -10080,7 +10230,7 @@ function NavController:BuildUI()
 		Size = UDim2.new(1, -85, 1, 0),
 		Position = UDim2.fromOffset(10, 0),
 		BackgroundTransparency = 1,
-		Text = "ZAIBEOCUTO x TRAIANIMEIRL v5.81",
+		Text = "ZAIBEOCUTO x TRAIANIMEIRL v5.83",
 		TextColor3 = Color3.fromRGB(235, 180, 50),
 		TextSize = 12,
 		TextTruncate = Enum.TextTruncate.AtEnd,
@@ -10705,6 +10855,7 @@ function NavController:OnHeartbeat(dt)
 		local cleanName = string.lower(stripLevelTag(target.Name))
 		state.LastMobPos = targetRoot.Position
 		state.LastMobName = cleanName
+		state.WaitSpotIsNpc = false
 		if cleanName ~= "" then
 			state.SpawnPointCache[cleanName] = CFrame.new(targetRoot.Position)
 		end
@@ -10777,16 +10928,18 @@ function NavController:OnHeartbeat(dt)
 			state.LastMobPos = nil
 			state.LastMobName = ""
 			state.LastFarmCFrame = nil
+			state.WaitSpotIsNpc = false
 			state.LastNpcSeekAt = -10
 		end
 
 		if config.AutoQuestFarm and not state.LastMobPos then
 			if (now - state.LastNpcSeekAt) >= 1.5 and not TeleportManager.State.Active then
 				state.LastNpcSeekAt = now
-				local waitCf, waitLabel = self:FindMobWaitCFrame(desiredMobName, QuestManager.State.CurrentQuest, QuestManager.State.LastKnownLevel)
+				local waitCf, waitLabel, isNpcSpot = self:FindMobWaitCFrame(desiredMobName, QuestManager.State.CurrentQuest, QuestManager.State.LastKnownLevel)
 				if waitCf then
 					state.LastMobPos = waitCf.Position
 					state.LastMobName = desiredClean
+					state.WaitSpotIsNpc = (isNpcSpot == true)
 					local hoverCf = CFrame.new(waitCf.Position + Vector3.new(0, config.SafeHoverOffset, 0)) * CFrame.Angles(math.rad(-90), 0, 0)
 					state.LastFarmCFrame = hoverCf
 					state.LastFarmLabel = waitLabel or "Spawn"
@@ -10794,6 +10947,28 @@ function NavController:OnHeartbeat(dt)
 						state.TravelMobKey = desiredClean
 						QuestManager.State.Stage = "FastFly->Island"
 						TeleportManager.ToCFrame(hoverCf, waitLabel or "Spawn", false)
+						return
+					end
+				end
+			end
+		elseif config.AutoQuestFarm and state.WaitSpotIsNpc and not TeleportManager.State.Active then
+			-- Once arrived near the Quest NPC, re-check for newly streamed-in mob models so we glide directly onto the mob cluster!
+			if (now - (state.LastWaitRefineAt or -10)) >= 2.0 then
+				state.LastWaitRefineAt = now
+				local mobCf, mobLabel = self:FindStreamedOutMobCFrame(desiredMobName)
+				if mobCf then
+					state.LastMobPos = mobCf.Position
+					state.WaitSpotIsNpc = false
+					if desiredClean ~= "" then
+						state.SpawnPointCache[desiredClean] = mobCf
+					end
+					local hoverCf = CFrame.new(mobCf.Position + Vector3.new(0, config.SafeHoverOffset, 0)) * CFrame.Angles(math.rad(-90), 0, 0)
+					state.LastFarmCFrame = hoverCf
+					state.LastFarmLabel = mobLabel or "MobSpot"
+					if (hoverCf.Position - root.Position).Magnitude > 60 then
+						state.TravelMobKey = desiredClean
+						QuestManager.State.Stage = "FastFly->Mob"
+						TeleportManager.ToCFrame(hoverCf, mobLabel or "MobSpot", false)
 						return
 					end
 				end
