@@ -1,4 +1,4 @@
--- Zaibeocuto x Traianimeirl HUB | Unified Build v5.83 (CRITICAL FIX: Random 0-Mob Freeze from Non-Transitive table.sort & Safe Instance ID)
+-- Zaibeocuto x Traianimeirl HUB | Unified Build v6.05 (Anti-Fling 100k-Stud Ocean Launch Fix: Strip Foreign Skill BodyMovers + Pre-Physics Combat Anchor + Void Mob Filter + Massless Hitbox + Safe Hover LookAt)
 local function _vn(s)
 	return (string.gsub(s, "~(%x%x)", function(h)
 		return string.char(tonumber(h, 16))
@@ -999,6 +999,16 @@ function ActionDispatcher.BuildAimCFrame(originPos, targetPos)
 	return CFrame.new(tPos)
 end
 
+-- Singularity-free downward aim CFrame (avoids collinear (0,-1,0) up-vector glitch in CFrame.lookAt)
+local function safeHoverLookAt(hoverPos, targetPos)
+	local dx = targetPos.X - hoverPos.X
+	local dz = targetPos.Z - hoverPos.Z
+	if (dx * dx + dz * dz) < 0.09 then
+		return CFrame.new(hoverPos) * CFrame.Angles(math.rad(-90), 0, 0)
+	end
+	return CFrame.lookAt(hoverPos, targetPos)
+end
+
 -- Leak-free M1 Remote invocation with 1.2s auto-release timeout
 function ActionDispatcher.InvokeM1Remote(actionStr, payload, cacheKey, formatTag)
 	local state = ActionDispatcher.State
@@ -1239,7 +1249,7 @@ function HitboxExpander.Apply(mobList, expandHitbox, hitboxSize)
 	for _, entry in ipairs(mobList) do
 		local model = entry.Model
 		local mRoot = entry.Root or (model and model:FindFirstChild("HumanoidRootPart"))
-		local hum = model and model:FindFirstChildOfClass("Humanoid")
+		local hum = model and (model:FindFirstChildOfClass("Humanoid") or model:FindFirstChildWhichIsA("Humanoid", true))
 		local isAlive = (hum and hum.Health > 0) or (not hum and entry.Alive == true)
 		if mRoot and mRoot.Parent and isAlive then
 			if not HitboxExpander.OriginalSizes[mRoot] then
@@ -1254,8 +1264,13 @@ function HitboxExpander.Apply(mobList, expandHitbox, hitboxSize)
 			)
 			if mRoot.Size ~= sz then
 				mRoot.Size = sz
-				mRoot.CanCollide = false
 				mRoot.Transparency = 0.72
+			end
+			if mRoot.CanCollide then
+				mRoot.CanCollide = false
+			end
+			if not mRoot.Massless then
+				mRoot.Massless = true
 			end
 		end
 	end
@@ -2248,17 +2263,29 @@ end
 -- ============================================================================
 local TeleportManager = {
 	Config = {
-		Speed = 480,
-		LongRangeSpeed = 1050,
+		Speed = 300,
+		LongRangeSpeed = 340,
+		SafeRecoverySpeed = 230,
+		UltraSafeSpeed = 185,
 		LongRangeThreshold = 60,
-		ArrivalThreshold = 6,
+		InstantTpMinDist = 140,
+		MaxStepPerFrame = 15,
+		ArrivalThreshold = 10,
 	},
 	State = {
 		Active = false,
 		Destination = nil,
 		Label = "Idle",
 		IsResume = false,
+		Phase = "IDLE",
 		LastPrepareAt = 0,
+		PrepareWaitUntil = 0,
+		VerifyUntil = 0,
+		SettleUntil = 0,
+		LastExpectedPos = nil,
+		LastDist = nil,
+		RubberbandCount = 0,
+		LastRubberbandAt = 0,
 	},
 }
 
@@ -2288,25 +2315,75 @@ function TeleportManager.InstantToCFrame(root, cf, label)
 	root.AssemblyAngularVelocity = Vector3.zero
 	root.CFrame = cf
 	TeleportManager.State.Label = label or "Arrived"
+	TeleportManager.State.LastPrepareAt = os.clock()
 	return true
 end
 
-function TeleportManager.ToCFrame(cf, label, isResume)
-	if TeleportManager.State.Active and TeleportManager.State.Destination == cf then
+function TeleportManager.StepShortMove(dt, root, goal)
+	if not root or typeof(goal) ~= "CFrame" then
 		return
 	end
+	local hum = root.Parent and root.Parent:FindFirstChildOfClass("Humanoid")
+	if hum and hum.Sit then
+		hum.Sit = false
+	end
+	local delta = goal.Position - root.Position
+	local dist = delta.Magnitude
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.AssemblyAngularVelocity = Vector3.zero
+	if dist <= 0.05 then
+		root.CFrame = goal
+		return
+	end
+	local now = os.clock()
+	local state = TeleportManager.State
+	if dist > 50 and (now - (state.LastPrepareAt or 0)) >= 0.65 then
+		state.LastPrepareAt = now
+		notifyTeleportPrepare(goal.Position)
+	end
+	local speed = ((state.RubberbandCount or 0) >= 1)
+		and TeleportManager.Config.SafeRecoverySpeed
+		or TeleportManager.Config.Speed
+	local maxStep = TeleportManager.Config.MaxStepPerFrame or 15
+	local step = math.min(dist, speed * math.min(dt, 0.04), maxStep)
+	root.CFrame = CFrame.new(root.Position + delta.Unit * step) * goal.Rotation
+end
+
+function TeleportManager.ToCFrame(cf, label, isResume)
+	local state = TeleportManager.State
+	if state.Active and state.Destination and (state.Destination.Position - cf.Position).Magnitude <= 8 then
+		return
+	end
+	local now = os.clock()
+	if (state.RubberbandCount or 0) > 0 and (now - (state.LastRubberbandAt or 0)) >= 25 then
+		state.RubberbandCount = 0
+	end
 	notifyTeleportPrepare(cf.Position)
-	TeleportManager.State.Destination = cf
-	TeleportManager.State.Active = true
-	TeleportManager.State.Label = label or "Target"
-	TeleportManager.State.IsResume = isResume == true
+	state.LastPrepareAt = now
+	state.Destination = cf
+	state.Active = true
+	state.Label = label or "Target"
+	state.IsResume = isResume == true
+	state.Phase = "START"
+	state.PrepareWaitUntil = 0
+	state.VerifyUntil = 0
+	state.SettleUntil = 0
+	state.LastExpectedPos = nil
+	state.LastDist = nil
 end
 
 function TeleportManager.Cancel()
-	TeleportManager.State.Active = false
-	TeleportManager.State.Destination = nil
-	TeleportManager.State.Label = "Idle"
-	TeleportManager.State.IsResume = false
+	local state = TeleportManager.State
+	state.Active = false
+	state.Destination = nil
+	state.Label = "Idle"
+	state.IsResume = false
+	state.Phase = "IDLE"
+	state.PrepareWaitUntil = 0
+	state.VerifyUntil = 0
+	state.SettleUntil = 0
+	state.LastExpectedPos = nil
+	state.LastDist = nil
 end
 
 function TeleportManager.Update(dt, root)
@@ -2320,6 +2397,7 @@ function TeleportManager.Update(dt, root)
 		hum.Sit = false
 	end
 
+	local now = os.clock()
 	local targetPos = state.Destination.Position
 	local delta = targetPos - root.Position
 	local dist = delta.Magnitude
@@ -2327,17 +2405,101 @@ function TeleportManager.Update(dt, root)
 	root.AssemblyLinearVelocity = Vector3.zero
 	root.AssemblyAngularVelocity = Vector3.zero
 
+	-- Initial phase decision: try network-safe Instant TP (with 90ms TeleportPrepare lead) for long jumps; fallback to Safe Glide if server snaps back
+	if state.Phase == "START" then
+		if dist <= TeleportManager.Config.ArrivalThreshold then
+			root.CFrame = state.Destination
+			TeleportManager.Cancel()
+			state.Label = "Arrived"
+			return false
+		end
+		if dist > TeleportManager.Config.InstantTpMinDist and (state.RubberbandCount or 0) < 2 then
+			local leadSec = ((state.RubberbandCount or 0) >= 1) and 0.22 or 0.09
+			notifyTeleportPrepare(targetPos)
+			state.LastPrepareAt = now
+			state.Phase = "PREPARE"
+			state.PrepareWaitUntil = now + leadSec
+			return true
+		else
+			state.Phase = "GLIDE"
+			state.LastExpectedPos = root.Position
+			state.LastDist = dist
+		end
+	end
+
+	-- Phase 1: Wait brief lead window so reliable TeleportPrepare reaches server BEFORE physics CFrame jumps (critical for high-ping emulators)
+	if state.Phase == "PREPARE" then
+		if now < state.PrepareWaitUntil then
+			return true
+		end
+		notifyTeleportPrepare(targetPos)
+		state.LastPrepareAt = now
+		root.CFrame = state.Destination
+		state.Phase = "VERIFY"
+		state.VerifyUntil = now + 0.30
+		state.LastExpectedPos = targetPos
+		state.LastDist = 0
+		return true
+	end
+
+	-- Phase 2: Hold at destination for 0.30s to verify server accepted the TP (catches 4000-stud snapbacks immediately!)
+	if state.Phase == "VERIFY" then
+		if dist > 120 then
+			state.RubberbandCount = (state.RubberbandCount or 0) + 1
+			state.LastRubberbandAt = now
+			if state.RubberbandCount == 1 then
+				-- Retry once with 220ms Prepare lead for high-ping emulator
+				notifyTeleportPrepare(targetPos)
+				state.LastPrepareAt = now
+				state.Phase = "PREPARE"
+				state.PrepareWaitUntil = now + 0.22
+			else
+				-- Server rejected Instant TP twice -> switch cleanly to Anti-Rubberband Safe Glide
+				notifyTeleportPrepare(targetPos)
+				state.LastPrepareAt = now
+				state.Phase = "GLIDE"
+				state.SettleUntil = now + 0.20
+				state.LastExpectedPos = root.Position
+				state.LastDist = dist
+			end
+			return true
+		end
+		root.CFrame = state.Destination
+		if now >= state.VerifyUntil then
+			state.RubberbandCount = 0
+			TeleportManager.Cancel()
+			state.Label = "Arrived"
+			return false
+		end
+		return true
+	end
+
+	-- Phase 3: Safe Emulator-Proof Glide (strict per-frame step cap + continuous TeleportPrepare + real-time snapback recovery)
+	if now < (state.SettleUntil or 0) then
+		state.LastExpectedPos = root.Position
+		state.LastDist = dist
+		return true
+	end
+
+	if state.LastExpectedPos and (root.Position - state.LastExpectedPos).Magnitude > 65 and state.LastDist and dist > (state.LastDist + 60) then
+		state.RubberbandCount = (state.RubberbandCount or 0) + 1
+		state.LastRubberbandAt = now
+		state.SettleUntil = now + 0.22
+		notifyTeleportPrepare(targetPos)
+		state.LastPrepareAt = now
+		state.LastExpectedPos = root.Position
+		state.LastDist = dist
+		return true
+	end
+
 	if dist <= TeleportManager.Config.ArrivalThreshold then
 		root.CFrame = state.Destination
-		state.Active = false
-		state.Destination = nil
+		TeleportManager.Cancel()
 		state.Label = "Arrived"
-		state.IsResume = false
 		return false
 	end
 
-	local now = os.clock()
-	if dist > 180 and (now - (state.LastPrepareAt or 0)) >= 0.75 then
+	if dist > 35 and (now - (state.LastPrepareAt or 0)) >= 0.65 then
 		state.LastPrepareAt = now
 		notifyTeleportPrepare(targetPos)
 	end
@@ -2345,9 +2507,30 @@ function TeleportManager.Update(dt, root)
 	local activeSpeed = (dist > TeleportManager.Config.LongRangeThreshold)
 		and TeleportManager.Config.LongRangeSpeed
 		or TeleportManager.Config.Speed
-	local step = math.min(dist, activeSpeed * math.min(dt, 0.05))
-	local nextPos = root.Position + delta.Unit * step
+	local maxStep = TeleportManager.Config.MaxStepPerFrame or 15
+	if (state.RubberbandCount or 0) >= 3 then
+		activeSpeed = TeleportManager.Config.UltraSafeSpeed
+		maxStep = 10
+	elseif (state.RubberbandCount or 0) >= 1 then
+		activeSpeed = TeleportManager.Config.SafeRecoverySpeed
+		maxStep = 12
+	end
+
+	-- Cruise safely above ocean water when gliding long horizontal distances, then descend cleanly over target
+	local moveTarget = targetPos
+	local horizDist = Vector3.new(targetPos.X - root.Position.X, 0, targetPos.Z - root.Position.Z).Magnitude
+	if horizDist > 60 then
+		local cruiseY = math.max(targetPos.Y, 48)
+		moveTarget = Vector3.new(targetPos.X, cruiseY, targetPos.Z)
+	end
+
+	local moveDelta = moveTarget - root.Position
+	local moveDist = moveDelta.Magnitude
+	local step = math.min(moveDist, activeSpeed * math.min(dt, 0.04), maxStep)
+	local nextPos = (moveDist > 0.01) and (root.Position + moveDelta.Unit * step) or moveTarget
 	root.CFrame = CFrame.new(nextPos) * state.Destination.Rotation
+	state.LastExpectedPos = nextPos
+	state.LastDist = (targetPos - nextPos).Magnitude
 	return true
 end
 
@@ -2376,6 +2559,9 @@ local QuestManager = {
 		Taking = false,
 		RemoteFails = {},
 		Blacklist = {},
+		BossRequireLiveCheck = {},
+		BossLiveProbeAt = {},
+		BossSkipPos = {},
 		SelectedNpcIndex = 1,
 		CachedNpcs = {},
 		LastNpcScan = 0,
@@ -2476,14 +2662,28 @@ function QuestManager.GetPlayerLevel(player)
 	return state.LastKnownLevel
 end
 
--- Bosses that NEVER spawn naturally (require dropping Ice/Magma Crystal & summoning at NPC)
-local function isSummonOnlyQuest(questName, mobName)
+-- Bosses that NEVER spawn naturally (require Crystal / Dark Beard's Totem to summon at NPC)
+local SUMMON_ONLY_BOSS_LEVELS = {
+	[3350] = true, -- The Ice King (Ice Crystal)
+	[3375] = true, -- The Crimson Demon (Magma Crystal)
+	[3475] = true, -- Dark Beard (Dark Beard's Totem)
+}
+
+local function isSummonOnlyQuest(questName, mobName, lvlHint, isSingleBoss)
 	local combined = string.lower(tostring(questName or "") .. " " .. tostring(mobName or ""))
-	if combined == " " then
+	if string.find(combined, "servant", 1, true) ~= nil then
 		return false
 	end
-	return string.find(combined, "ice king", 1, true) ~= nil
+	if string.find(combined, "ice king", 1, true) ~= nil
 		or string.find(combined, "crimson demon", 1, true) ~= nil
+		or string.find(combined, "dark beard", 1, true) ~= nil
+	then
+		return true
+	end
+	if isSingleBoss and lvlHint and SUMMON_ONLY_BOSS_LEVELS[lvlHint] then
+		return true
+	end
+	return false
 end
 
 local function isNonMobQuest(questName, mobName)
@@ -2568,15 +2768,45 @@ function QuestManager.LoadFromModule()
 	return parsed
 end
 
-function QuestManager.SelectBestQuest(playerLevel)
+function QuestManager.SelectBestQuest(playerLevel, nav, root)
 	local records = QuestManager.LoadFromModule()
+	local state = QuestManager.State
 	local now = os.clock()
 	local best = nil
 
 	for _, rec in ipairs(records) do
 		if rec.Level <= playerLevel then
-			local blockedUntil = QuestManager.State.Blacklist[rec.QuestName]
-			if not blockedUntil or now >= blockedUntil then
+			local qKey = rec.QuestName
+			local blockedUntil = state.Blacklist[qKey]
+			local eligible = (not blockedUntil) or (now >= blockedUntil)
+
+			-- If this Boss was previously skipped for 0 mob, verify it actually respawned before re-accepting
+			if eligible and rec.IsBoss and state.BossRequireLiveCheck[qKey] and nav and nav.IsBossPresentRemotely then
+				local lastProbe = state.BossLiveProbeAt[qKey] or -10
+				if (now - lastProbe) >= 2.5 then
+					state.BossLiveProbeAt[qKey] = now
+					local isLive = nav:IsBossPresentRemotely(rec.MobName)
+					if isLive then
+						state.BossRequireLiveCheck[qKey] = nil
+						state.Blacklist[qKey] = nil
+					else
+						-- If we are on/near the Boss's island (<= 900 studs), Roblox would stream it if alive -> definitely still dead; silently extend cooldown
+						local skipPos = state.BossSkipPos[qKey]
+						local sameIsland = (root ~= nil and skipPos ~= nil and (skipPos - root.Position).Magnitude <= 900)
+						if sameIsland or (skipPos == nil) then
+							state.Blacklist[qKey] = now + 20
+							eligible = false
+						else
+							-- Different island & full cooldown already elapsed -> allow 1 clean check (and clear flag until next skip)
+							state.BossRequireLiveCheck[qKey] = nil
+						end
+					end
+				else
+					eligible = false
+				end
+			end
+
+			if eligible then
 				best = rec
 			end
 		else
@@ -2791,7 +3021,7 @@ function QuestManager.HasActiveQuestGui(player)
 		cache.QuestCount = nil
 	end
 	if not questFrame or not questFrame:IsA("GuiObject") then
-		return false, nil, nil, nil
+		return false, nil, nil, nil, 0
 	end
 
 	local board = cache.Board
@@ -2805,7 +3035,7 @@ function QuestManager.HasActiveQuestGui(player)
 
 	local visible = questFrame.Visible and (board == nil or board.Visible)
 	if not visible then
-		return false, nil, nil, nil
+		return false, nil, nil, nil, 0
 	end
 
 	local qNameLbl = cache.QuestName
@@ -2814,12 +3044,14 @@ function QuestManager.HasActiveQuestGui(player)
 	local countText = (qCountLbl and qCountLbl:IsA("TextLabel") and qCountLbl.Text) or ""
 
 	if nameText == "" or nameText == "????" or string.find(countText, "?", 1, true) then
-		return false, nil, nil, nil
+		return false, nil, nil, nil, 0
 	end
 
 	local curNum, maxNum = string.match(countText, "(%d+)%s*/%s*(%d+)")
-	if curNum and maxNum and tonumber(curNum) >= tonumber(maxNum) then
-		return false, nil, nil, nil
+	local curVal = tonumber(curNum) or 0
+	local maxVal = tonumber(maxNum)
+	if maxVal and curVal >= maxVal then
+		return false, nil, nil, nil, curVal
 	end
 
 	local boardLvl = tonumber(string.match(nameText, "%[%D*(%d+)%D*%]"))
@@ -2835,7 +3067,7 @@ function QuestManager.HasActiveQuestGui(player)
 		end
 	end
 
-	return true, nameText, boardLvl, tonumber(maxNum)
+	return true, nameText, boardLvl, maxVal, curVal
 end
 
 function QuestManager.AbandonActiveQuest(player)
@@ -2969,23 +3201,34 @@ function QuestManager.TriggerTakeAsync(player, candidate)
 	end)
 end
 
-function QuestManager.BlacklistActiveBoss(player, mobName, durationSec)
+function QuestManager.BlacklistActiveBoss(player, mobName, durationSec, bossPos)
 	local state = QuestManager.State
-	local untilAt = os.clock() + (durationSec or 60)
+	local untilAt = os.clock() + (durationSec or 75)
 	local targetClean = string.lower(string.gsub(tostring(mobName or ""), "%s*%[.-%]", ""))
 	targetClean = string.gsub(targetClean, "^%s*(.-)%s*$", "%1")
 	local added = false
 
-	if state.CurrentQuest and state.CurrentQuest.QuestName then
-		state.Blacklist[state.CurrentQuest.QuestName] = untilAt
+	local function markBoss(qName)
+		if type(qName) ~= "string" or qName == "" then
+			return
+		end
+		state.Blacklist[qName] = untilAt
+		state.BossRequireLiveCheck[qName] = true
+		state.BossLiveProbeAt[qName] = 0
+		if typeof(bossPos) == "Vector3" and bossPos.Magnitude > 5 then
+			state.BossSkipPos[qName] = bossPos
+		end
 		added = true
+	end
+
+	if state.CurrentQuest and state.CurrentQuest.QuestName then
+		markBoss(state.CurrentQuest.QuestName)
 	end
 	if state.LastTakenQuest and state.LastTakenQuest.QuestName and state.LastTakenQuest.IsBoss then
 		local lastClean = string.lower(string.gsub(tostring(state.LastTakenQuest.MobName or ""), "%s*%[.-%]", ""))
 		lastClean = string.gsub(lastClean, "^%s*(.-)%s*$", "%1")
 		if targetClean == "" or lastClean == targetClean then
-			state.Blacklist[state.LastTakenQuest.QuestName] = untilAt
-			added = true
+			markBoss(state.LastTakenQuest.QuestName)
 		end
 	end
 	if targetClean ~= "" then
@@ -2994,8 +3237,7 @@ function QuestManager.BlacklistActiveBoss(player, mobName, durationSec)
 				local rClean = string.lower(string.gsub(tostring(rec.MobName or ""), "%s*%[.-%]", ""))
 				rClean = string.gsub(rClean, "^%s*(.-)%s*$", "%1")
 				if rClean == targetClean then
-					state.Blacklist[rec.QuestName] = untilAt
-					added = true
+					markBoss(rec.QuestName)
 				end
 			end
 		end
@@ -3019,8 +3261,8 @@ function QuestManager.Step(player, root, autoAbandonOutdated, nav)
 	local level = QuestManager.GetPlayerLevel(player)
 	QuestManager.DismissNpcDialogue(player, false)
 
-	local bestCandidate = QuestManager.SelectBestQuest(level)
-	local hasActive, activeBoardText, boardLvl, maxCount = QuestManager.HasActiveQuestGui(player)
+	local bestCandidate = QuestManager.SelectBestQuest(level, nav, root)
+	local hasActive, activeBoardText, boardLvl, maxCount, curCount = QuestManager.HasActiveQuestGui(player)
 
 	if hasActive then
 		local matched = QuestManager.MatchQuestFromBoardText(activeBoardText, boardLvl, maxCount)
@@ -3029,17 +3271,20 @@ function QuestManager.Step(player, root, autoAbandonOutdated, nav)
 		state.ActiveIsBoss = activeIsBoss
 		state.ActiveBoardLevel = boardLvl or (matched and tonumber(string.match(tostring(matched.MobName or ""), "%[%D*(%d+)%D*%]"))) or activeLvl
 
+		local hasProgress = (curCount or 0) > 0
 		local isOutdated = false
-		if isSummonOnlyQuest(activeBoardText, matched and matched.MobName or "") then
+		if isSummonOnlyQuest(activeBoardText, matched and matched.MobName or "", activeLvl or boardLvl, activeIsBoss) then
 			isOutdated = true
 		elseif matched and state.Blacklist[matched.QuestName] and now < state.Blacklist[matched.QuestName] then
 			isOutdated = true
-		elseif autoAbandonOutdated and bestCandidate and activeLvl then
-			if activeLvl < bestCandidate.Level then
+		elseif autoAbandonOutdated and bestCandidate and not hasProgress and not bestCandidate.IsBoss then
+			-- Only auto-abandon an untouched (0/x) quest when a HIGHER-level normal mob quest unlocks;
+			-- NEVER abandon an in-progress quest (curCount > 0) and NEVER abandon just to chase a Boss quest!
+			if activeLvl and activeLvl < bestCandidate.Level then
+				isOutdated = true
+			elseif not matched and maxCount == 1 and (not boardLvl or boardLvl < bestCandidate.Level) then
 				isOutdated = true
 			end
-		elseif autoAbandonOutdated and bestCandidate and not matched and maxCount == 1 and (not boardLvl or boardLvl < bestCandidate.Level) then
-			isOutdated = true
 		end
 
 		if isOutdated then
@@ -3068,7 +3313,9 @@ function QuestManager.Step(player, root, autoAbandonOutdated, nav)
 
 	if not bestCandidate then
 		table.clear(state.Blacklist)
-		bestCandidate = QuestManager.SelectBestQuest(level)
+		table.clear(state.BossRequireLiveCheck)
+		table.clear(state.BossLiveProbeAt)
+		bestCandidate = QuestManager.SelectBestQuest(level, nav, root)
 		state.TargetMobName = bestCandidate and bestCandidate.MobName or nil
 	end
 	if not bestCandidate then
@@ -3425,10 +3672,12 @@ function RaidController.GetArenaMobs(nav, root)
 		local alive = {}
 		for _, entry in ipairs(state.CachedArenaMobs) do
 			if nav:IsValidNpc(entry.Model) then
-				local mRoot = entry.Model.HumanoidRootPart
-				entry.Pos = mRoot.Position
-				entry.Dist = (mRoot.Position - root.Position).Magnitude
-				table.insert(alive, entry)
+				local mRoot = nav:GetMobRoot(entry.Model)
+				if mRoot then
+					entry.Pos = mRoot.Position
+					entry.Dist = (mRoot.Position - root.Position).Magnitude
+					table.insert(alive, entry)
+				end
 			end
 		end
 		if #alive > 0 then
@@ -3446,8 +3695,9 @@ function RaidController.GetArenaMobs(nav, root)
 		if seen[model] or not nav:IsValidNpc(model) then
 			return
 		end
+		local mRoot = nav:GetMobRoot(model)
+		if not mRoot then return end
 		seen[model] = true
-		local mRoot = model.HumanoidRootPart
 		if mRoot.Position.Y >= minMobY then
 			local dist = (mRoot.Position - root.Position).Magnitude
 			local horizDist = Vector3.new(mRoot.Position.X - root.Position.X, 0, mRoot.Position.Z - root.Position.Z).Magnitude
@@ -3830,7 +4080,8 @@ function RaidController.Step(nav, dt, character, root)
 			state.HitCurrentTarget = false
 		end
 
-		local tRoot = chosen.HumanoidRootPart
+		local tRoot = nav:GetMobRoot(chosen)
+		if not tRoot then return end
 		state.CurrentTargetName = chosen.Name
 		state.LastArenaAnchor = tRoot.Position
 
@@ -3851,7 +4102,7 @@ function RaidController.Step(nav, dt, character, root)
 
 		local goal
 		if isCastingSkill and (tRoot.Position - hoverPos).Magnitude > 0.05 then
-			goal = CFrame.lookAt(hoverPos, tRoot.Position)
+			goal = safeHoverLookAt(hoverPos, tRoot.Position)
 		else
 			goal = CFrame.new(hoverPos) * CFrame.Angles(math.rad(-90), 0, 0)
 		end
@@ -6084,7 +6335,7 @@ function BossController.Step(nav, dt, character, root)
 
 			local goal
 			if isCastingSkill and (tRoot.Position - hoverPos).Magnitude > 0.05 then
-				goal = CFrame.lookAt(hoverPos, tRoot.Position)
+				goal = safeHoverLookAt(hoverPos, tRoot.Position)
 			else
 				goal = CFrame.new(hoverPos) * CFrame.Angles(math.rad(-90), 0, 0)
 			end
@@ -7542,10 +7793,12 @@ function Sea2Controller.GetFishmanMobs(nav, root)
 		local alive = {}
 		for _, entry in ipairs(st.CachedMobs) do
 			if nav:IsValidNpc(entry.Model) then
-				local mRoot = entry.Model.HumanoidRootPart
-				entry.Pos = mRoot.Position
-				entry.Dist = (mRoot.Position - root.Position).Magnitude
-				table.insert(alive, entry)
+				local mRoot = nav:GetMobRoot(entry.Model)
+				if mRoot then
+					entry.Pos = mRoot.Position
+					entry.Dist = (mRoot.Position - root.Position).Magnitude
+					table.insert(alive, entry)
+				end
 			end
 		end
 		if #alive > 0 then
@@ -7590,8 +7843,9 @@ function Sea2Controller.GetFishmanMobs(nav, root)
 		if not prio then
 			return
 		end
+		local mRoot = nav:GetMobRoot(model)
+		if not mRoot then return end
 		seen[model] = true
-		local mRoot = model.HumanoidRootPart
 		table.insert(list, {
 			Model = model,
 			Pos = mRoot.Position,
@@ -7899,14 +8153,15 @@ function Sea2Controller.Step(nav, dt, character, root)
 			st.HitCurrentTarget = false
 		end
 
-		local tRoot = chosen.HumanoidRootPart
+		local tRoot = nav:GetMobRoot(chosen)
+		if not tRoot then return end
 		st.CurrentTargetName = chosen.Name
 		HitboxExpander.Apply(mobs, true, nav.Config.HitboxSize)
 
 		local hoverPos = tRoot.Position + Vector3.new(0, nav.Config.HeightOffset, 0)
 		local goal
 		if isCastingSkill and (tRoot.Position - hoverPos).Magnitude > 0.05 then
-			goal = CFrame.lookAt(hoverPos, tRoot.Position)
+			goal = safeHoverLookAt(hoverPos, tRoot.Position)
 		else
 			goal = CFrame.new(hoverPos) * CFrame.Angles(math.rad(-90), 0, 0)
 		end
@@ -8478,6 +8733,1304 @@ function FastModeController.SetEnabled(enable, immediate)
 end
 
 -- ============================================================================
+-- MODULE 7.4: Sea3Controller (v5.87 - Auto Sea 3: Lv.4000 + 6 Materials + Jack Stones + The Squid + Kraken Tentacle + Whirlpool)
+-- ============================================================================
+local SEA3_MIN_LEVEL = 4000
+local SEA2_JACK_STONES_FALLBACK_CF = CFrame.new(6559, 457, -3230)
+local SEA2_THE_SQUID_FALLBACK_CF = CFrame.new(-6127, 17, 1805)
+local SEA2_SUMMON_TENTACLE_FALLBACK_CF = CFrame.new(-8056, 33, 3222)
+
+local SEA3_REQUIRED_MATERIALS = {
+	{ Key = "Log", Label = "Log", Need = 50, Aliases = { "log", "woodlog" } },
+	{ Key = "Fresh Fish", Label = "Fish", Need = 50, Aliases = { "freshfish", "fresh fish" } },
+	{ Key = "Angellic's Feather", Label = "Feather", Need = 15, Aliases = { "angellicsfeather", "angelicsfeather", "angellicfeather", "angelicfeather" } },
+	{ Key = "Pile of Bones", Label = "Bones", Need = 10, Aliases = { "pileofbones", "pileofbone" } },
+	{ Key = "Undead's Ooze", Label = "Ooze", Need = 10, Aliases = { "undeadsooze", "undeadooze" } },
+	{ Key = "Sea King's Blood", Label = "SKBlood", Need = 1, Aliases = { "seakingsblood", "seakingblood", "skblood" } },
+}
+
+local SEA3_CRAFT_WORDS = {
+	"craft", "make", "create", "forge", "heart of sea", "yes", "accept", "confirm", "sure",
+	"ok", "okay", "next", "continue", "talk", "third sea", "sea 3", "sail", "travel", "go",
+	"ready", "unlock", "enter",
+	_vn("ch~E1~BA~BF t~E1~BA~A1o"),
+	_vn("~C4~91~E1~BB~93ng ~C3~BD"),
+	_vn("ti~E1~BA~BFp t~E1~BB~A5c"),
+	_vn("ch~E1~BA~A5p nh~E1~BA~ADn"),
+	_vn("x~C3~A1c nh~E1~BA~ADn"),
+	_vn("c~C3~B3"),
+}
+
+local Sea3Controller = {
+	Config = {
+		Enabled = false,
+		MinLevel = SEA3_MIN_LEVEL,
+		HoverHeight = 24,
+		LowHpHoverHeight = 18,
+		MinWaterClearance = 20,
+		SafeHeight = 45,
+		HitboxSize = 36,
+	},
+	State = {
+		Status = "IDLE",
+		CurrentTargetName = "none",
+		HasHeartOfSea = false,
+		AllMaterialsReady = false,
+		MissingSummary = "",
+		QuestActive = false,
+		SquidQuestAccepted = false,
+		SquidInteractCount = 0,
+		SquidAcceptedAt = 0,
+		UnlockedSea3 = false,
+		KrakenKilled = false,
+		SawKrakenLive = false,
+		KrakenCount = 0,
+		LastProgressCheck = -10,
+		LastInteractAt = -10,
+		LastDialogueAt = -10,
+		LastAltarScanAt = -10,
+		LastWhirlpoolScanAt = -10,
+		CachedAltarCf = nil,
+		CachedAltarObj = nil,
+		CachedWhirlpoolPart = nil,
+		MaterialCounts = {},
+		HopTimer = 0,
+		HopIndex = 1,
+		HitCurrentTarget = false,
+		CurrentTarget = nil,
+		NpcCache = {},
+		IsFlying = false,
+		LastPrepareAt = 0,
+		KrakenLostSince = 0,
+		LastKrakenPos = nil,
+		KrakenSkipUntil = setmetatable({}, { __mode = "k" }),
+		KrakenTrackModel = nil,
+		KrakenTrackHp = -1,
+		KrakenLastDropAt = 0,
+		CraftCloseTries = 0,
+	},
+}
+
+function Sea3Controller.ResetState()
+	local st = Sea3Controller.State
+	st.Status = "IDLE"
+	st.CurrentTargetName = "none"
+	st.HasHeartOfSea = false
+	st.AllMaterialsReady = false
+	st.MissingSummary = ""
+	st.QuestActive = false
+	st.SquidQuestAccepted = false
+	st.SquidInteractCount = 0
+	st.SquidAcceptedAt = 0
+	st.UnlockedSea3 = false
+	st.KrakenKilled = false
+	st.SawKrakenLive = false
+	st.KrakenCount = 0
+	st.LastProgressCheck = -10
+	st.LastInteractAt = -10
+	st.LastDialogueAt = -10
+	st.LastAltarScanAt = -10
+	st.LastWhirlpoolScanAt = -10
+	st.CachedAltarCf = nil
+	st.CachedAltarObj = nil
+	st.CachedWhirlpoolPart = nil
+	st.MaterialCounts = {}
+	st.HopTimer = 0
+	st.HopIndex = 1
+	st.HitCurrentTarget = false
+	st.CurrentTarget = nil
+	st.NpcCache = {}
+	st.IsFlying = false
+	st.LastPrepareAt = 0
+	st.KrakenLostSince = 0
+	st.LastKrakenPos = nil
+	table.clear(st.KrakenSkipUntil)
+	st.KrakenTrackModel = nil
+	st.KrakenTrackHp = -1
+	st.KrakenLastDropAt = 0
+	st.CraftCloseTries = 0
+end
+
+function Sea3Controller.NeedsHover()
+	local st = Sea3Controller.State
+	return st.IsFlying == true or (st.KrakenCount or 0) > 0
+end
+
+function Sea3Controller.IsActive(player)
+	if not Sea3Controller.Config.Enabled then
+		return false
+	end
+	local sea = Sea2Controller.DetectCurrentSea()
+	if sea ~= 2 then
+		return false
+	end
+	local lvl = QuestManager.GetPlayerLevel(player)
+	return lvl >= (Sea3Controller.Config.MinLevel or SEA3_MIN_LEVEL)
+end
+
+function Sea3Controller.CheckProgress(player, character, force)
+	local st = Sea3Controller.State
+	local now = os.clock()
+	if not force and (now - st.LastProgressCheck) < 1.2 then
+		return st
+	end
+	st.LastProgressCheck = now
+
+	local counts = {}
+	for _, m in ipairs(SEA3_REQUIRED_MATERIALS) do
+		counts[m.Key] = 0
+	end
+
+	local hasHeart = false
+	local unlocked = st.UnlockedSea3
+
+	local function recordItem(rawName, rawAmt)
+		local norm = normalizeKey(tostring(rawName or ""))
+		if norm == "" then
+			return
+		end
+		local amt = tonumber(rawAmt) or 1
+		if norm == "heartofsea" or string.find(norm, "heartofsea", 1, true) then
+			if amt > 0 then
+				hasHeart = true
+			end
+		end
+		if norm == "krakenscache" or norm == "krakencache" or string.find(norm, "krakenscache", 1, true) or string.find(norm, "krakencache", 1, true) then
+			if amt > 0 then
+				unlocked = true
+			end
+		end
+		for _, m in ipairs(SEA3_REQUIRED_MATERIALS) do
+			for _, alias in ipairs(m.Aliases) do
+				if norm == normalizeKey(alias) then
+					if amt > (counts[m.Key] or 0) then
+						counts[m.Key] = amt
+					end
+					break
+				end
+			end
+		end
+	end
+
+	local function scanToolContainer(container)
+		if not container then return end
+		for _, obj in ipairs(container:GetChildren()) do
+			recordItem(obj.Name, 1)
+		end
+	end
+
+	scanToolContainer(player:FindFirstChild("Backpack"))
+	scanToolContainer(character)
+
+	local pStats = player:FindFirstChild("PlayerStats")
+	if pStats then
+		for _, obj in ipairs(pStats:GetChildren()) do
+			local lowName = string.lower(obj.Name)
+			if obj:IsA("StringValue") then
+				local val = tostring(obj.Value or "")
+				if lowName == "material" or lowName == "materials" or lowName == "inventory" or lowName == "items" then
+					local okJ, decoded = pcall(HttpService.JSONDecode, HttpService, val)
+					if okJ and type(decoded) == "table" then
+						for k, v in pairs(decoded) do
+							if type(v) == "number" then
+								recordItem(k, v)
+							elseif type(v) == "table" then
+								local nm = v.Name or v.Item or k
+								local am = v.Amount or v.Count or v.Quantity or 1
+								recordItem(nm, am)
+							elseif type(v) == "string" then
+								recordItem(v, 1)
+							end
+						end
+					end
+				elseif string.find(lowName, "thirdsea", 1, true)
+					or string.find(lowName, "sea3", 1, true)
+					or string.find(lowName, "kraken", 1, true)
+					or string.find(lowName, "tentacle", 1, true)
+					or lowName == "questprogression"
+				then
+					local lowVal = string.lower(val)
+					if string.find(lowVal, "thirdsea", 1, true)
+						or string.find(lowVal, "sea3", 1, true)
+						or string.find(lowVal, "kraken", 1, true)
+						or string.find(lowVal, "tentacle", 1, true)
+						or string.find(lowVal, "squid", 1, true)
+						or string.find(lowVal, "unlock", 1, true)
+						or string.find(lowVal, "done", 1, true)
+						or string.find(lowVal, "yes", 1, true)
+						or string.find(lowVal, "true", 1, true)
+					then
+						if lowName ~= "questprogression" then
+							unlocked = true
+						elseif string.find(lowVal, "thirdsea", 1, true)
+							or string.find(lowVal, "sea3", 1, true)
+							or string.find(lowVal, "kraken", 1, true)
+							or string.find(lowVal, "tentacle", 1, true)
+						then
+							unlocked = true
+						end
+					end
+				end
+			elseif obj:IsA("BoolValue") then
+				if (string.find(lowName, "thirdsea", 1, true) or string.find(lowName, "sea3", 1, true)) and obj.Value == true then
+					unlocked = true
+				end
+			elseif obj:IsA("NumberValue") or obj:IsA("IntValue") then
+				if (string.find(lowName, "thirdsea", 1, true) or string.find(lowName, "sea3", 1, true)) and obj.Value >= 1 then
+					unlocked = true
+				end
+				recordItem(obj.Name, obj.Value)
+			end
+		end
+	end
+
+	local missingParts = {}
+	local allReady = true
+	for _, m in ipairs(SEA3_REQUIRED_MATERIALS) do
+		local cur = counts[m.Key] or 0
+		if cur < m.Need then
+			allReady = false
+			table.insert(missingParts, string.format("%s %d/%d", m.Label, cur, m.Need))
+		end
+	end
+
+	local questActive = false
+	local hasActiveQ, activeText = QuestManager.HasActiveQuestGui(player)
+	if hasActiveQ and type(activeText) == "string" then
+		local lowQ = string.lower(activeText)
+		if string.find(lowQ, "kraken", 1, true)
+			or string.find(lowQ, "tentacle", 1, true)
+			or string.find(lowQ, "squid", 1, true)
+			or string.find(lowQ, "heart of sea", 1, true)
+			or string.find(lowQ, "third sea", 1, true)
+		then
+			questActive = true
+		end
+	end
+
+	st.MaterialCounts = counts
+	st.HasHeartOfSea = hasHeart
+	st.AllMaterialsReady = allReady
+	st.MissingSummary = (#missingParts > 0) and table.concat(missingParts, ", ") or "DU 6/6 NL"
+	st.QuestActive = questActive or (st.SquidQuestAccepted == true)
+	if unlocked then
+		st.UnlockedSea3 = true
+	end
+	return st
+end
+
+function Sea3Controller.FindKrakenMobs(nav, root, character, forceBroad)
+	local st = Sea3Controller.State
+	local now = os.clock()
+	local list = {}
+	local seen = {}
+	local altarPos = SEA2_SUMMON_TENTACLE_FALLBACK_CF.Position
+	local nearAltar = root and ((root.Position - altarPos).Magnitude <= 600)
+	local refWaterY = BossController.GetWaterSurfaceY(altarPos, character)
+
+	local function addIfValid(model, requireName)
+		if seen[model] or not nav:IsValidNpc(model) then
+			return
+		end
+		local mRoot = nav:GetMobRoot(model)
+		if not mRoot then
+			return
+		end
+		if requireName then
+			local low = string.lower(model.Name)
+			if not (string.find(low, "kraken", 1, true) or string.find(low, "tentacle", 1, true)) then
+				return
+			end
+		else
+			if (mRoot.Position - altarPos).Magnitude > 450 then
+				return
+			end
+		end
+		local kHum = model:FindFirstChildOfClass("Humanoid") or model:FindFirstChildWhichIsA("Humanoid", true)
+		local hpVal = kHum and kHum.Health or 1e9
+		local maxHpVal = (kHum and kHum.MaxHealth > 0) and kHum.MaxHealth or 1e9
+		local skipUntil = st.KrakenSkipUntil[model]
+		local isSkipped = (skipUntil ~= nil and now < skipUntil)
+		-- Detect bugged upside-down / sky-floating tentacle (abnormally high above ocean surface)
+		local isFloating = (mRoot.Position.Y > (refWaterY + 50)) or (mRoot.Position.Y < (refWaterY - 65))
+		seen[model] = true
+		table.insert(list, {
+			Model = model,
+			Root = mRoot,
+			Humanoid = kHum,
+			Health = hpVal,
+			MaxHealth = maxHpVal,
+			Alive = true,
+			IsSkipped = isSkipped,
+			IsFloating = isFloating,
+			Dist = (mRoot.Position - root.Position).Magnitude,
+			Id = safeInstanceId(model),
+		})
+	end
+
+	local models = nav:CollectMonsterModels(false)
+	for _, model in ipairs(models) do
+		addIfValid(model, true)
+	end
+	-- Always do a broad scan if forceBroad or <= 1 tentacle found near altar so a 2nd healthy tentacle is never missed!
+	if forceBroad or (#list <= 1 and nearAltar) then
+		local broadModels = nav:CollectMonsterModels(true)
+		for _, model in ipairs(broadModels) do
+			addIfValid(model, true)
+		end
+		if #list == 0 and nearAltar then
+			for _, model in ipairs(broadModels) do
+				addIfValid(model, false)
+			end
+		end
+	end
+
+	table.sort(list, function(a, b)
+		-- 1. Unskipped (not stalled/bugged) ALWAYS first
+		if a.IsSkipped ~= b.IsSkipped then
+			return not a.IsSkipped
+		end
+		-- 2. Normal sea-level tentacle ALWAYS before a sky-floating bugged tentacle
+		if a.IsFloating ~= b.IsFloating then
+			return not a.IsFloating
+		end
+		-- 3. Finish damaged/lowest-HP tentacle first
+		if math.abs(a.Health - b.Health) >= 50 then
+			return a.Health < b.Health
+		end
+		-- 4. Nearest tentacle
+		if math.abs(a.Dist - b.Dist) >= 2 then
+			return a.Dist < b.Dist
+		end
+		return a.Id < b.Id
+	end)
+	return list
+end
+
+function Sea3Controller.FindAltarCFrame(squidCf)
+	local st = Sea3Controller.State
+	local now = os.clock()
+
+	-- 1. Direct NPC lookup for "Summon Tentacle" (display name: Mystery Altar) in workspace.AllNPC / ReplicatedStorage.NPC
+	local npcObj, npcCf = Sea2Controller.FindNpc("SummonTentacle", { "summontentacle", "summon tentacle", "mysteryaltar", "mystery altar" }, SEA2_SUMMON_TENTACLE_FALLBACK_CF)
+	if npcCf then
+		st.CachedAltarCf = npcCf
+		st.CachedAltarObj = npcObj
+		return npcCf, npcObj
+	end
+
+	if st.CachedAltarCf and (now - st.LastAltarScanAt) < 5 then
+		return st.CachedAltarCf, st.CachedAltarObj
+	end
+	st.LastAltarScanAt = now
+
+	local bestCf, bestObj, bestScore = nil, nil, -1
+	local function consider(obj, score)
+		local cf = nil
+		if obj:IsA("BasePart") and obj.Position.Magnitude > 5 then
+			cf = obj.CFrame
+		elseif obj:IsA("Model") then
+			local p = obj:FindFirstChild("HumanoidRootPart") or obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart")
+			if p and p.Position.Magnitude > 5 then
+				cf = p.CFrame
+			else
+				local ok, piv = pcall(obj.GetPivot, obj)
+				if ok and typeof(piv) == "CFrame" and piv.Position.Magnitude > 5 then
+					cf = piv
+				end
+			end
+		end
+		if cf and score > bestScore then
+			bestScore = score
+			bestCf = cf
+			bestObj = obj
+		end
+	end
+
+	local squidPos = squidCf and squidCf.Position or nil
+	local containers = {}
+	for _, fName in ipairs({ "AllNPC", "NPCs", "NPC", "Island", "Islands" }) do
+		local f = workspace:FindFirstChild(fName)
+		if f then table.insert(containers, f) end
+	end
+	local rsNpc = ReplicatedStorage:FindFirstChild("NPC")
+	if rsNpc then table.insert(containers, rsNpc) end
+
+	for _, folder in ipairs(containers) do
+		for _, desc in ipairs(folder:GetDescendants()) do
+			if desc:IsA("Model") or desc:IsA("BasePart") then
+				local low = string.lower(desc.Name)
+				local norm = normalizeKey(low)
+				if string.find(norm, "mysteryaltar", 1, true) or string.find(low, "mystery altar", 1, true) then
+					consider(desc, 200)
+				elseif (string.find(low, "altar", 1, true) or string.find(low, "kraken", 1, true)) and not string.find(low, "summonaltar", 1, true) then
+					local pos = nil
+					if desc:IsA("BasePart") then
+						pos = desc.Position
+					elseif desc:IsA("Model") then
+						local p = desc:FindFirstChild("HumanoidRootPart") or desc.PrimaryPart or desc:FindFirstChildWhichIsA("BasePart")
+						pos = p and p.Position or nil
+					end
+					if pos and (not squidPos or (pos - squidPos).Magnitude <= 3500) then
+						local sc = 40
+						if desc:FindFirstChildWhichIsA("ProximityPrompt", true) or desc:FindFirstChildWhichIsA("ClickDetector", true) then
+							sc = sc + 50
+						end
+						consider(desc, sc)
+					end
+				end
+			end
+		end
+	end
+
+	if bestCf then
+		st.CachedAltarCf = bestCf
+		st.CachedAltarObj = bestObj
+		return bestCf, bestObj
+	end
+	return nil, nil
+end
+
+function Sea3Controller.FindWhirlpool(refPos)
+	local st = Sea3Controller.State
+	local now = os.clock()
+	if st.CachedWhirlpoolPart and st.CachedWhirlpoolPart.Parent and (now - st.LastWhirlpoolScanAt) < 8 then
+		return st.CachedWhirlpoolPart
+	end
+	st.LastWhirlpoolScanAt = now
+
+	local bestPart, bestScore = nil, -1
+	for _, desc in ipairs(workspace:GetDescendants()) do
+		if desc:IsA("BasePart") and desc.Position.Magnitude > 5 then
+			local low = string.lower(desc.Name)
+			local pLow = desc.Parent and string.lower(desc.Parent.Name) or ""
+			if string.find(low, "whirlpool", 1, true)
+				or string.find(low, "vortex", 1, true)
+				or string.find(low, "thirdsea", 1, true)
+				or string.find(low, "sea3", 1, true)
+				or string.find(pLow, "whirlpool", 1, true)
+				or string.find(pLow, "thirdsea", 1, true)
+			then
+				local sc = 30
+				if refPos and (desc.Position - refPos).Magnitude < 1800 then
+					sc = sc + 40
+				end
+				if desc:FindFirstChildOfClass("TouchTransmitter") or desc:FindFirstChildOfClass("ProximityPrompt") then
+					sc = sc + 30
+				end
+				if sc > bestScore then
+					bestScore = sc
+					bestPart = desc
+				end
+			end
+		end
+	end
+
+	st.CachedWhirlpoolPart = bestPart
+	return bestPart
+end
+
+local function isGuiObjTrulyVisible(obj)
+	if not obj or not obj.Parent then
+		return false
+	end
+	if obj:IsA("GuiObject") then
+		if not obj.Visible then
+			return false
+		end
+		local sz = obj.AbsoluteSize
+		if sz.X < 4 or sz.Y < 4 then
+			return false
+		end
+	end
+	local cur = obj.Parent
+	while cur do
+		if cur:IsA("ScreenGui") then
+			return cur.Enabled == true
+		end
+		if cur:IsA("GuiObject") then
+			if not cur.Visible then
+				return false
+			end
+			local cLow = string.lower(cur.Name)
+			if cLow == "starterframe" or cLow == "questframe" or cLow == "questboard" then
+				return false
+			end
+		end
+		cur = cur.Parent
+	end
+	return false
+end
+
+local function getButtonDisplayText(btn)
+	local txt = ""
+	if btn:IsA("TextButton") then
+		txt = string.lower(stripRichTags(btn.Text))
+	end
+	if txt == "" then
+		for _, lbl in ipairs(btn:GetDescendants()) do
+			if lbl:IsA("TextLabel") and lbl.Visible then
+				local t = string.lower(stripRichTags(lbl.Text))
+				if t ~= "" then
+					txt = t
+					break
+				end
+			end
+		end
+	end
+	return txt
+end
+
+local SEA3_EXACT_ACTION_WORDS = {
+	["heart of sea"] = 100,
+	["craft"] = 90,
+	["forge"] = 90,
+	["make"] = 85,
+	["create"] = 85,
+	["buy"] = 85,
+	["accept"] = 80,
+	["confirm"] = 80,
+	["yes"] = 75,
+	["sure"] = 70,
+	["ok"] = 65,
+	["okay"] = 65,
+	["next"] = 60,
+	["continue"] = 60,
+	["unlock"] = 75,
+	["enter"] = 70,
+	["third sea"] = 75,
+	["sea 3"] = 75,
+	[_vn("ch~E1~BA~BF t~E1~BA~A1o")] = 90,
+	[_vn("~C4~91~E1~BB~93ng ~C3~BD")] = 80,
+	[_vn("ch~E1~BA~A5p nh~E1~BA~ADn")] = 80,
+	[_vn("x~C3~A1c nh~E1~BA~ADn")] = 80,
+	[_vn("ti~E1~BA~BFp t~E1~BB~A5c")] = 65,
+}
+
+local function isHeartOfSeaText(rawStr)
+	local low = string.lower(stripRichTags(tostring(rawStr or "")))
+	local norm = normalizeKey(low)
+	return string.find(low, "heart of sea", 1, true) ~= nil or string.find(norm, "heartofsea", 1, true) ~= nil
+end
+
+local function findOpenRecipeCraftButton(pGui)
+	for _, gui in ipairs(pGui:GetChildren()) do
+		if gui:IsA("ScreenGui") and gui.Enabled and not SEA2_IGNORED_GUI_NAMES[string.lower(gui.Name)] then
+			for _, desc in ipairs(gui:GetDescendants()) do
+				if desc:IsA("TextLabel") and isGuiObjTrulyVisible(desc) then
+					local t = string.lower(stripRichTags(desc.Text))
+					-- Only match when the Heart of Sea detail popup itself is open (unique description text), NOT the main craft grid!
+					if string.find(t, "precious gemstone", 1, true) or string.find(t, "hidden secrets", 1, true) then
+						local popup = desc.Parent
+						while popup and popup.Parent and popup.Parent ~= gui and popup:IsA("GuiObject") do
+							local sz = popup.AbsoluteSize
+							if sz.X >= 180 and sz.Y >= 120 then
+								break
+							end
+							popup = popup.Parent
+						end
+						if popup and popup:IsA("GuiObject") then
+							local pPos = popup.AbsolutePosition
+							local pSz = popup.AbsoluteSize
+							local craftBtn, craftScore = nil, -1
+							for _, child in ipairs(popup:GetDescendants()) do
+								if (child:IsA("ImageButton") or child:IsA("TextButton")) and isGuiObjTrulyVisible(child) then
+									local cName = string.lower(child.Name)
+									local cTxt = getButtonDisplayText(child)
+									local isClose = (cTxt == "x" or string.find(cName, "close", 1, true) or string.find(cName, "exit", 1, true) or string.find(cName, "cancel", 1, true) or string.find(cName, "back", 1, true))
+									local isTopRight = (child.AbsolutePosition.Y < pPos.Y + pSz.Y * 0.28) and (child.AbsolutePosition.X > pPos.X + pSz.X * 0.75)
+									local isHeartCard = isHeartOfSeaText(cTxt) or isHeartOfSeaText(cName)
+									local inBottomRight = (child.AbsolutePosition.Y >= pPos.Y + pSz.Y * 0.60) and (child.AbsolutePosition.X >= pPos.X + pSz.X * 0.50)
+									local hasCraftWord = string.find(cName, "craft", 1, true) or string.find(cName, "forge", 1, true) or string.find(cName, "hammer", 1, true) or string.find(cName, "build", 1, true) or string.find(cName, "buy", 1, true) or string.find(cName, "make", 1, true)
+										or string.find(cTxt, "craft", 1, true) or string.find(cTxt, "forge", 1, true) or string.find(cTxt, "make", 1, true) or string.find(cTxt, "buy", 1, true)
+									if not isClose and not isTopRight and not isHeartCard and (inBottomRight or hasCraftWord) then
+										local sc = (hasCraftWord and 100 or 0) + (inBottomRight and 70 or 0)
+										if sc > craftScore then
+											craftScore = sc
+											craftBtn = child
+										end
+									end
+								end
+							end
+							if craftBtn then
+								return craftBtn, true
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	return nil, false
+end
+
+local function hasSiblingHeartOfSeaLabel(btn)
+	local parent = btn.Parent
+	if not parent or not parent:IsA("GuiObject") then
+		return false
+	end
+	local pSz = parent.AbsoluteSize
+	if pSz.X > 320 or pSz.Y > 320 then
+		return false
+	end
+	if isHeartOfSeaText(parent.Name) then
+		return true
+	end
+	for _, sib in ipairs(parent:GetChildren()) do
+		if sib ~= btn and sib:IsA("TextLabel") and isGuiObjTrulyVisible(sib) and isHeartOfSeaText(sib.Text) then
+			return true
+		end
+	end
+	return false
+end
+
+local function isCraftPanelMarkerText(rawStr)
+	local low = string.lower(stripRichTags(tostring(rawStr or "")))
+	return isHeartOfSeaText(low)
+		or string.find(low, "diamond key", 1, true) ~= nil
+		or string.find(low, "precious gemstone", 1, true) ~= nil
+		or string.find(low, "hidden secrets", 1, true) ~= nil
+end
+
+function Sea3Controller.FindCraftGuiCloseButton(player)
+	local pGui = player:FindFirstChild("PlayerGui")
+	if not pGui then return nil, nil, nil end
+
+	for _, gui in ipairs(pGui:GetChildren()) do
+		if gui:IsA("ScreenGui") and gui.Enabled then
+			local gLow = string.lower(gui.Name)
+			if not SEA2_IGNORED_GUI_NAMES[gLow] then
+				local isMainGui = (gLow == "maingui")
+				local craftAnchor = nil
+				for _, desc in ipairs(gui:GetDescendants()) do
+					if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and isGuiObjTrulyVisible(desc) then
+						if isCraftPanelMarkerText(desc.Text) then
+							craftAnchor = desc
+							break
+						end
+					end
+				end
+				if not craftAnchor and not isMainGui and (string.find(gLow, "jack", 1, true) or string.find(gLow, "craft", 1, true)) then
+					craftAnchor = gui:FindFirstChildWhichIsA("GuiObject")
+				end
+				if craftAnchor then
+					-- Walk up to the top-level craft container Frame inside ScreenGui
+					local container = craftAnchor
+					while container.Parent and container.Parent ~= gui and container.Parent:IsA("GuiObject") do
+						local pNameLow = string.lower(container.Parent.Name)
+						if isMainGui and (pNameLow == "maingui" or pNameLow == "hud") then
+							break
+						end
+						container = container.Parent
+					end
+					local cPos = container:IsA("GuiObject") and container.AbsolutePosition or Vector2.zero
+					local cSz = container:IsA("GuiObject") and container.AbsoluteSize or Vector2.new(400, 300)
+					local bestX, bestXScore = nil, -1
+					local searchRoot = isMainGui and container or gui
+					for _, b in ipairs(searchRoot:GetDescendants()) do
+						if (b:IsA("TextButton") or b:IsA("ImageButton")) and isGuiObjTrulyVisible(b) then
+							local bName = string.lower(b.Name)
+							local bTxt = getButtonDisplayText(b)
+							local sc = -1
+							if bTxt == "x" then
+								sc = 120
+							elseif string.find(bName, "close", 1, true) or string.find(bName, "exit", 1, true) then
+								sc = 100
+							elseif b.AbsoluteSize.X <= 64 and b.AbsoluteSize.Y <= 64
+								and b.AbsolutePosition.X >= (cPos.X + cSz.X * 0.72)
+								and b.AbsolutePosition.Y <= (cPos.Y + cSz.Y * 0.30)
+							then
+								sc = 80
+							end
+							if sc > bestXScore then
+								bestXScore = sc
+								bestX = b
+							end
+						end
+					end
+					return bestX, container, gui
+				end
+			end
+		end
+	end
+	return nil, nil, nil
+end
+
+function Sea3Controller.CloseCraftGui(player, nav)
+	local st = Sea3Controller.State
+	pcall(function()
+		_G.NPCTalk = false
+	end)
+	local closeBtn, container, screenGui = Sea3Controller.FindCraftGuiCloseButton(player)
+	if not container and not screenGui then
+		st.CraftCloseTries = 0
+		return false
+	end
+
+	st.CraftCloseTries = (st.CraftCloseTries or 0) + 1
+
+	-- 1. Fire DelGui RemoteEvent if the ScreenGui has one (clean server-side unlock)
+	if screenGui then
+		local delRem = screenGui:FindFirstChild("DelGui")
+		if delRem and delRem:IsA("RemoteEvent") then
+			pcall(delRem.FireServer, delRem)
+		end
+	end
+
+	-- 2. Click the red X close button (Try replicatesignal on try 1, VIM click on try 2, Touch on try 3)
+	if closeBtn then
+		local mode = (st.CraftCloseTries == 1) and 1 or ((st.CraftCloseTries == 2) and 2 or 3)
+		Sea2Controller.ClickGuiButton(closeBtn, mode, nav)
+	end
+
+	-- 3. Hard fallback after 3 tries: directly hide the craft panel/GUI so The Squid can never be blocked!
+	if st.CraftCloseTries >= 3 then
+		if screenGui and string.lower(screenGui.Name) ~= "maingui" then
+			pcall(function() screenGui.Enabled = false end)
+		elseif container and container:IsA("GuiObject") then
+			pcall(function() container.Visible = false end)
+		end
+		st.CraftCloseTries = 0
+	end
+	return true
+end
+
+function Sea3Controller.FindBestActionButton(player, allowCraft)
+	local pGui = player:FindFirstChild("PlayerGui")
+	if not pGui then return nil, false end
+
+	-- Priority 1 (Step 2 only): if the Heart of Sea Recipes popup is open, click its Hammer/Craft button
+	if allowCraft then
+		local recipeBtn, recipeOpen = findOpenRecipeCraftButton(pGui)
+		if recipeOpen and recipeBtn then
+			return recipeBtn, true
+		end
+	end
+
+	local bestBtn, bestScore = nil, -1
+	local hasAnyNpcGui = false
+
+	for _, gui in ipairs(pGui:GetChildren()) do
+		if gui:IsA("ScreenGui") and gui.Enabled then
+			local gLow = string.lower(gui.Name)
+			if not SEA2_IGNORED_GUI_NAMES[gLow] then
+				local isMainGui = (gLow == "maingui")
+				for _, desc in ipairs(gui:GetDescendants()) do
+					if (desc:IsA("TextButton") or desc:IsA("ImageButton")) and isGuiObjTrulyVisible(desc) then
+						-- Skip MainGui's hidden/template Dialogue ("Peodude")
+						local skipDesc = false
+						if isMainGui then
+							local p = desc.Parent
+							while p and p ~= gui do
+								if string.lower(p.Name) == "dialogue" then
+									skipDesc = true
+									break
+								end
+								p = p.Parent
+							end
+						end
+						if not skipDesc then
+							local txt = getButtonDisplayText(desc)
+							local nameLow = string.lower(desc.Name)
+							local isNeg = false
+							for _, nw in ipairs(SEA2_NEG_BUTTON_WORDS) do
+								if txt == nw or nameLow == nw or string.find(nameLow, "close", 1, true) or string.find(nameLow, "cancel", 1, true) or string.find(nameLow, "decline", 1, true) then
+									isNeg = true
+									break
+								end
+							end
+							if not isNeg then
+								local isHeartOrCraft = isHeartOfSeaText(txt) or isHeartOfSeaText(nameLow) or hasSiblingHeartOfSeaLabel(desc)
+									or string.find(txt, "craft", 1, true) ~= nil or string.find(nameLow, "craft", 1, true) ~= nil
+								local score = -1
+								if isHeartOrCraft then
+									if allowCraft then
+										score = (isHeartOfSeaText(txt) or isHeartOfSeaText(nameLow) or hasSiblingHeartOfSeaLabel(desc)) and 110 or 88
+									end
+								else
+									score = SEA3_EXACT_ACTION_WORDS[txt] or SEA3_EXACT_ACTION_WORDS[nameLow] or -1
+									if score < 0 and (string.find(txt, "accept", 1, true) or string.find(nameLow, "accept", 1, true)) then
+										score = 78
+									end
+								end
+								if score > 0 then
+									hasAnyNpcGui = true
+									if not isMainGui then
+										score = score + 10
+									end
+									if score > bestScore then
+										bestScore = score
+										bestBtn = desc
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	-- Fallback (Step 2 only): if "Heart of Sea" is a TextLabel inside a card Frame whose clickable button is nested deeper
+	if allowCraft and not bestBtn then
+		for _, gui in ipairs(pGui:GetChildren()) do
+			if gui:IsA("ScreenGui") and gui.Enabled and not SEA2_IGNORED_GUI_NAMES[string.lower(gui.Name)] then
+				for _, desc in ipairs(gui:GetDescendants()) do
+					if desc:IsA("TextLabel") and isGuiObjTrulyVisible(desc) and isHeartOfSeaText(desc.Text) then
+						local card = desc.Parent
+						if card and card:IsA("GuiObject") and card.AbsoluteSize.X <= 320 and card.AbsoluteSize.Y <= 320 then
+							for _, sub in ipairs(card:GetDescendants()) do
+								if (sub:IsA("TextButton") or sub:IsA("ImageButton")) and isGuiObjTrulyVisible(sub) then
+									return sub, true
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return bestBtn, hasAnyNpcGui
+end
+
+function Sea3Controller.TryClickSea3Dialogue(player, nav, allowCraft)
+	local btn, hasOpen = Sea3Controller.FindBestActionButton(player, allowCraft)
+	if btn then
+		Sea2Controller.ClickGuiButton(btn, "Sea3", nav)
+		return true, true
+	end
+	return false, hasOpen
+end
+
+function Sea3Controller.Step(nav, dt, character, root)
+	local st = Sea3Controller.State
+	local player = nav.LocalPlayer
+	local now = os.clock()
+
+	if not Sea3Controller.IsActive(player) then
+		return
+	end
+
+	local hum = character:FindFirstChildOfClass("Humanoid")
+	if not hum or hum.Health <= 0 then
+		st.Status = "CHO HOI SINH..."
+		return
+	end
+
+	Sea3Controller.CheckProgress(player, character, false)
+
+	local function flyTo(goalCf, label)
+		if not goalCf then return false end
+		local dist = (goalCf.Position - root.Position).Magnitude
+		nav.State.Distance = dist
+		if dist > 35 then
+			st.IsFlying = true
+			nav:SetHoverStabilizer(root, true)
+			if (now - (st.LastPrepareAt or 0)) >= 0.35 then
+				st.LastPrepareAt = now
+				TeleportManager.InstantToCFrame(root, goalCf, label or "Sea3")
+			else
+				root.AssemblyLinearVelocity = Vector3.zero
+				root.AssemblyAngularVelocity = Vector3.zero
+				root.CFrame = goalCf
+			end
+			return false
+		end
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+		if dist > 12 then
+			st.IsFlying = false
+			root.CFrame = goalCf
+			return false
+		end
+		st.IsFlying = false
+		return true
+	end
+
+	-- STEP 4B: If Kraken Tentacle is live right now -> Skip bugged/floating tentacles + Auto-switch on 2.5s HP stall!
+	local krakens = Sea3Controller.FindKrakenMobs(nav, root, character, false)
+	st.KrakenCount = #krakens
+	if #krakens > 0 then
+		st.SawKrakenLive = true
+		st.KrakenLostSince = 0
+
+		local hasHealthyTentacle = (not krakens[1].IsSkipped) and (not krakens[1].IsFloating)
+
+		-- Sticky lock ONLY while current target is healthy (not skipped, not floating in the sky)
+		local chosen = nil
+		if st.CurrentTarget and nav:IsValidNpc(st.CurrentTarget) then
+			for _, entry in ipairs(krakens) do
+				if entry.Model == st.CurrentTarget then
+					if (not entry.IsSkipped) and (not entry.IsFloating or not hasHealthyTentacle) then
+						chosen = entry
+					end
+					break
+				end
+			end
+		end
+		if not chosen then
+			chosen = krakens[1]
+		end
+
+		-- Track HP drop on the active tentacle so bugged/invulnerable tentacles NEVER waste time!
+		if st.KrakenTrackModel ~= chosen.Model then
+			st.KrakenTrackModel = chosen.Model
+			st.KrakenTrackHp = chosen.Health
+			st.KrakenLastDropAt = now
+		elseif chosen.Health < (st.KrakenTrackHp - 1) then
+			st.KrakenTrackHp = chosen.Health
+			st.KrakenLastDropAt = now
+		end
+
+		st.CurrentTarget = chosen.Model
+		st.CurrentTargetName = chosen.Model.Name
+		st.IsFlying = true
+		nav:SetHoverStabilizer(root, true)
+
+		local tRoot = chosen.Root
+		local aimPos = tRoot.Position
+		local waterY = BossController.GetWaterSurfaceY(aimPos, character)
+		-- If this tentacle's root is floating high in the sky, try aiming at its lowest valid body part above water
+		if aimPos.Y > (waterY + 50) then
+			local bestPartPos = aimPos
+			for _, sub in ipairs(chosen.Model:GetDescendants()) do
+				if sub:IsA("BasePart") and sub ~= tRoot and sub.Position.Magnitude > 5 then
+					if sub.Position.Y >= (waterY - 10) and sub.Position.Y < bestPartPos.Y then
+						bestPartPos = sub.Position
+					end
+				end
+			end
+			aimPos = bestPartPos
+		end
+
+		st.LastKrakenPos = aimPos
+		local hpRatio = (chosen.MaxHealth and chosen.MaxHealth > 0 and chosen.MaxHealth < 1e9)
+			and (chosen.Health / chosen.MaxHealth)
+			or 1
+
+		local baseHover = (hpRatio <= 0.30)
+			and (Sea3Controller.Config.LowHpHoverHeight or 18)
+			or (Sea3Controller.Config.HoverHeight or 24)
+		local desiredY = aimPos.Y + baseHover
+
+		local minClear = (hpRatio <= 0.30) and 18 or (Sea3Controller.Config.MinWaterClearance or 20)
+		local minSeaSafeY = waterY + minClear
+		if desiredY < minSeaSafeY then
+			desiredY = minSeaSafeY
+		end
+
+		HitboxExpander.Apply(krakens, true, Sea3Controller.Config.HitboxSize or 36)
+
+		local hoverPos = Vector3.new(aimPos.X, desiredY, aimPos.Z)
+		local expectedHoverDist = (hoverPos - aimPos).Magnitude
+		local attackReach = math.max(nav.Config.AttackRange, expectedHoverDist + 38)
+
+		local isCastingSkill = ActionDispatcher.State.SkillBusy
+			or (now < ActionDispatcher.State.AimLockUntil)
+			or (now < ActionDispatcher.State.LockTargetUntil)
+
+		local goal
+		if isCastingSkill and (aimPos - hoverPos).Magnitude > 0.05 then
+			goal = safeHoverLookAt(hoverPos, aimPos)
+		else
+			goal = CFrame.new(hoverPos) * CFrame.Angles(math.rad(-90), 0, 0)
+		end
+
+		local distToGoal = (goal.Position - root.Position).Magnitude
+		if distToGoal > 25 or root.Position.Y < (desiredY - 8) then
+			if distToGoal > 30 and (now - (st.LastPrepareAt or 0)) >= 0.35 then
+				st.LastPrepareAt = now
+				TeleportManager.InstantToCFrame(root, goal, chosen.Model.Name)
+			else
+				root.AssemblyLinearVelocity = Vector3.zero
+				root.AssemblyAngularVelocity = Vector3.zero
+				root.CFrame = goal
+			end
+		else
+			local alpha = 1 - (1 - math.clamp(nav.Config.SmoothAlpha, 0.01, 1)) ^ (dt * 60)
+			root.CFrame = root.CFrame:Lerp(goal, math.clamp(alpha, 0, 1))
+		end
+
+		local dist = (aimPos - root.Position).Magnitude
+		nav.State.Distance = dist
+
+		-- 2.5s HP-stall guard: if attacking this tentacle deals 0 damage for 2.5s, skip it for 15s and instantly teleport to another tentacle!
+		if dist <= attackReach and (now - st.KrakenLastDropAt) >= 2.5 then
+			local broadList = (#krakens > 1) and krakens or Sea3Controller.FindKrakenMobs(nav, root, character, true)
+			local alt = nil
+			for _, entry in ipairs(broadList) do
+				if entry.Model ~= chosen.Model and not entry.IsSkipped then
+					alt = entry
+					break
+				end
+			end
+			if alt then
+				st.KrakenSkipUntil[chosen.Model] = now + 15
+				st.CurrentTarget = alt.Model
+				st.KrakenTrackModel = alt.Model
+				st.KrakenTrackHp = alt.Health
+				st.KrakenLastDropAt = now
+				local altPos = alt.Root.Position
+				local altWY = BossController.GetWaterSurfaceY(altPos, character)
+				local altGoal = CFrame.new(altPos.X, math.max(altPos.Y + 24, altWY + 22), altPos.Z) * CFrame.Angles(math.rad(-90), 0, 0)
+				TeleportManager.InstantToCFrame(root, altGoal, alt.Model.Name)
+				st.Status = "B4: BO XUC TU LOI -> DOI MUC TIEU!"
+				return
+			else
+				-- Only 1 tentacle left: reset stall timer so we keep attacking without freezing
+				st.KrakenLastDropAt = now
+			end
+		end
+
+		st.Status = string.format("B4: DANH KRAKEN (%d | HP:%d%% | Y:%.0f)", #krakens, math.floor(math.clamp(hpRatio * 100, 0, 100) + 0.5), desiredY)
+		if dist <= attackReach then
+			ActionDispatcher.StepAction(player, character, aimPos, true, nav.Config.CycleAbilities, true, root.Position, tRoot)
+		end
+		return
+	end
+
+	local function interactAndProcess(npcObj, npcHint, allowCraft)
+		local _, hasOpenGui = Sea3Controller.FindBestActionButton(player, allowCraft)
+		if (now - st.LastDialogueAt) >= 0.45 then
+			st.LastDialogueAt = now
+			local clicked, stillOpen = Sea3Controller.TryClickSea3Dialogue(player, nav, allowCraft)
+			if clicked or stillOpen then
+				hasOpenGui = true
+				st.LastInteractAt = now
+				Sea3Controller.CheckProgress(player, character, true)
+				return
+			end
+		end
+		if hasOpenGui then
+			return
+		end
+		if (now - st.LastInteractAt) >= 1.8 then
+			st.LastInteractAt = now
+			if npcObj then
+				Sea2Controller.InteractNpc(player, root, npcObj)
+				local pp = npcObj:FindFirstChildWhichIsA("ProximityPrompt", true)
+				if pp and pp.Enabled and type(fireproximityprompt) == "function" then
+					pcall(fireproximityprompt, pp)
+				end
+				local cd = npcObj:FindFirstChildWhichIsA("ClickDetector", true)
+				if cd and type(fireclickdetector) == "function" then
+					pcall(fireclickdetector, cd)
+				end
+			end
+			Sea3Controller.CheckProgress(player, character, true)
+		end
+	end
+
+	-- Anti-bounce post-Kraken verification: never bolt back to The Squid on a 1-frame flicker!
+	if st.SawKrakenLive and #krakens == 0 then
+		Sea3Controller.CheckProgress(player, character, true)
+		if st.UnlockedSea3 then
+			st.SawKrakenLive = false
+			st.KrakenKilled = true
+			st.KrakenLostSince = 0
+			st.Status = "B5: CO KRAKEN CACHE -> VE THE SQUID"
+		else
+			if st.KrakenLostSince == 0 then
+				st.KrakenLostSince = now
+			end
+			local waitSec = now - st.KrakenLostSince
+			local anchorPos = st.LastKrakenPos or SEA2_SUMMON_TENTACLE_FALLBACK_CF.Position
+			local wY = BossController.GetWaterSurfaceY(anchorPos, character)
+			local safeHoverCf = CFrame.new(anchorPos.X, math.max(anchorPos.Y + 28, wY + 26), anchorPos.Z) * CFrame.Angles(math.rad(-90), 0, 0)
+			if waitSec < 8.0 then
+				st.IsFlying = true
+				nav:SetHoverStabilizer(root, true)
+				flyTo(safeHoverCf, "WaitKraken")
+				st.Status = string.format("B4: CHO XUC TU / CACHE (%.1fs)", 8.0 - waitSec)
+				return
+			end
+			st.SawKrakenLive = false
+			st.KrakenLostSince = 0
+			if not st.HasHeartOfSea then
+				st.KrakenKilled = true
+				st.UnlockedSea3 = true
+				st.Status = "B5: XONG KRAKEN -> VE THE SQUID"
+			end
+		end
+	end
+
+	-- STEP 5: Unlocked Sea 3 -> Talk to The Squid & enter Whirlpool
+	if st.UnlockedSea3 then
+		local squidObj, squidCf = Sea2Controller.FindNpc("TheSquid", { "thesquid", "squid" }, SEA2_THE_SQUID_FALLBACK_CF)
+		local wp = Sea3Controller.FindWhirlpool(squidCf and squidCf.Position or root.Position)
+		if wp and wp.Parent then
+			st.CurrentTargetName = "Whirlpool (Sea 3)"
+			st.Status = "B5: VAO LOC XOAY -> SEA 3"
+			local arrived = flyTo(CFrame.new(wp.Position + Vector3.new(0, 4, 0)), "Whirlpool")
+			if arrived and (now - st.LastInteractAt) >= 1.2 then
+				st.LastInteractAt = now
+				local pp = wp:FindFirstChildWhichIsA("ProximityPrompt", true)
+				if pp and type(fireproximityprompt) == "function" then
+					pcall(fireproximityprompt, pp)
+				end
+				if type(firetouchinterest) == "function" then
+					pcall(firetouchinterest, root, wp, 0)
+					task.delay(0.15, function()
+						pcall(firetouchinterest, root, wp, 1)
+					end)
+				end
+			end
+			return
+		end
+		if squidCf then
+			st.CurrentTargetName = "The Squid (Viridians)"
+			st.Status = "B5: NOI CHUYEN THE SQUID -> SEA 3"
+			local arrived = flyTo(CFrame.new(squidCf.Position + Vector3.new(0, 3, -5)), "The Squid")
+			if arrived then
+				nav:SetHoverStabilizer(root, false)
+				interactAndProcess(squidObj, "The Squid")
+			end
+			return
+		end
+	end
+
+	-- STEP 4A: Quest Active -> Go to Mystery Altar & summon Kraken Tentacle
+	if st.QuestActive then
+		local _, squidCf = Sea2Controller.FindNpc("TheSquid", { "thesquid", "squid" }, SEA2_THE_SQUID_FALLBACK_CF)
+		local altarCf, altarObj = Sea3Controller.FindAltarCFrame(squidCf)
+		if altarCf then
+			st.CurrentTargetName = "Mystery Altar (Kraken)"
+			st.Status = "B4: TRIEU HOI KRAKEN TAI MYSTERY ALTAR"
+			local arrived = flyTo(CFrame.new(altarCf.Position + Vector3.new(0, 3, -5)), "Mystery Altar")
+			if arrived then
+				nav:SetHoverStabilizer(root, false)
+				local bp = player:FindFirstChild("Backpack")
+				if bp then
+					for _, tool in ipairs(bp:GetChildren()) do
+						if tool:IsA("Tool") and string.find(normalizeKey(tool.Name), "heartofsea", 1, true) then
+							pcall(function() hum:EquipTool(tool) end)
+							break
+						end
+					end
+				end
+				local pGuiA = player:FindFirstChild("PlayerGui")
+				if pGuiA then
+					for _, g in ipairs(pGuiA:GetChildren()) do
+						if g:IsA("ScreenGui") and g.Enabled and not SEA2_IGNORED_GUI_NAMES[string.lower(g.Name)] and string.lower(g.Name) ~= "maingui" then
+							local okBody, bodyTxt = pcall(extractDialogueBodyText, g)
+							if okBody and type(bodyTxt) == "string" and string.find(bodyTxt, "already strong", 1, true) then
+								st.KrakenKilled = true
+								st.UnlockedSea3 = true
+								st.Status = "B5: DA MO SEA 3 -> VE THE SQUID"
+								return
+							end
+						end
+					end
+				end
+				interactAndProcess(altarObj, "Summon Tentacle")
+			end
+			return
+		end
+		st.CurrentTargetName = "Mystery Altar"
+		st.Status = "B4: DANG TIM MYSTERY ALTAR..."
+		return
+	end
+
+	-- STEP 3: Have Heart of Sea -> First close Jack Stones Craft GUI (red X), then go to The Squid
+	if st.HasHeartOfSea then
+		local xBtn, craftFrame, craftGui = Sea3Controller.FindCraftGuiCloseButton(player)
+		if xBtn or craftFrame or craftGui then
+			st.CurrentTargetName = "Dong bang che tao"
+			st.Status = "B2->B3: BAM DAU X TAT BANG CHE TAO..."
+			if (now - st.LastDialogueAt) >= 0.40 then
+				st.LastDialogueAt = now
+				Sea3Controller.CloseCraftGui(player, nav)
+			end
+			return
+		end
+		local squidObj, squidCf = Sea2Controller.FindNpc("TheSquid", { "thesquid", "squid" }, SEA2_THE_SQUID_FALLBACK_CF)
+		if squidCf then
+			st.CurrentTargetName = "The Squid (Japan)"
+			st.Status = "B3: GAP THE SQUID NHAN NV"
+			local arrived = flyTo(CFrame.new(squidCf.Position + Vector3.new(0, 3, -5)), "The Squid")
+			if arrived then
+				nav:SetHoverStabilizer(root, false)
+				-- 1. If we already clicked Accept on The Squid >= 1.2s ago, advance straight to Altar Island
+				if st.SquidAcceptedAt > 0 and (now - st.SquidAcceptedAt) >= 1.2 then
+					st.SquidQuestAccepted = true
+					st.QuestActive = true
+					st.Status = "B4: DA NHAN NV -> RA BE THO"
+					return
+				end
+				-- 2. Read FULL assembled dialogue text (handles split Group/Char TextLabels like "Good Luck...")
+				local pGui = player:FindFirstChild("PlayerGui")
+				if pGui then
+					for _, g in ipairs(pGui:GetChildren()) do
+						if g:IsA("ScreenGui") and g.Enabled and not SEA2_IGNORED_GUI_NAMES[string.lower(g.Name)] and string.lower(g.Name) ~= "maingui" then
+							local okBody, bodyTxt = pcall(extractDialogueBodyText, g)
+							if okBody and type(bodyTxt) == "string" and string.find(bodyTxt, "good luck", 1, true) then
+								st.SquidQuestAccepted = true
+								st.QuestActive = true
+								st.Status = "B4: DA NHAN NV -> RA BE THO"
+								return
+							end
+						end
+					end
+				end
+				-- 3. Click Accept if dialogue is open and record SquidAcceptedAt
+				local btn, hasOpen = Sea3Controller.FindBestActionButton(player, false)
+				if btn and (now - st.LastDialogueAt) >= 0.45 then
+					st.LastDialogueAt = now
+					st.LastInteractAt = now
+					Sea2Controller.ClickGuiButton(btn, "Sea3", nav)
+					st.SquidAcceptedAt = now
+					return
+				end
+				if hasOpen then
+					return
+				end
+				-- 4. Open The Squid dialogue; after 3 attempts with no Accept button (quest already accepted), move to Altar
+				if (now - st.LastInteractAt) >= 1.8 then
+					st.LastInteractAt = now
+					st.SquidInteractCount = (st.SquidInteractCount or 0) + 1
+					if st.SquidInteractCount >= 3 then
+						st.SquidQuestAccepted = true
+						st.QuestActive = true
+						st.Status = "B4: CHUYEN RA BE THO"
+						return
+					end
+					if squidObj then
+						Sea2Controller.InteractNpc(player, root, squidObj)
+					end
+				end
+			end
+			return
+		end
+		st.Status = "B3: TIM DAO JAPAN / THE SQUID..."
+		return
+	end
+
+	-- STEP 2: All 6 Materials Ready -> Go to Fiore Mansion & craft Heart of Sea at Jack Stones
+	if st.AllMaterialsReady then
+		local jackObj, jackCf = Sea2Controller.FindNpc("JackStones", { "jackstones", "jackstone" }, SEA2_JACK_STONES_FALLBACK_CF)
+		if jackCf then
+			st.CurrentTargetName = "Jack Stones (Fiore)"
+			st.Status = "B2: CHE TAO HEART OF SEA"
+			local arrived = flyTo(CFrame.new(jackCf.Position + Vector3.new(0, 3, -5)), "Jack Stones")
+			if arrived then
+				nav:SetHoverStabilizer(root, false)
+				interactAndProcess(jackObj, "Jack Stones", true)
+			end
+			return
+		end
+		st.Status = "B2: TIM FIORE / JACK STONES..."
+		return
+	end
+
+	-- STEP 1: Missing one or more of the 6 materials -> Display exact missing list
+	st.IsFlying = false
+	st.CurrentTargetName = "Thieu Nguyen Lieu"
+	st.Status = "B1: THIEU NL -> " .. st.MissingSummary
+	nav:RestoreCollisions()
+end
+
+-- ============================================================================
 -- MODULE 7.8: SettingsManager (v5.40 - Persistent Auto-Save & Auto-Load Config)
 -- ============================================================================
 local SETTINGS_FILE = "ZxT_HubSettings_v1.json"
@@ -8492,6 +10045,7 @@ local NON_PERSIST_TOGGLES = {
 	AutoBoss = true,
 	AutoQuestFarm = true,
 	AutoSea2 = true,
+	AutoSea3 = true,
 	Enabled = true,
 }
 
@@ -8514,7 +10068,7 @@ function SettingsManager.Save(nav)
 	end
 
 	local payload = {
-		Version = 583,
+		Version = 605,
 		RaidDifficulty = RaidController.Config.Difficulty,
 		RaidSafeMode = RaidController.Config.SafeLeechMode == true,
 		RaidSafeHeight = RaidController.Config.SafeHeight,
@@ -8687,6 +10241,8 @@ local NavController = {
 		LastMobPos = nil,
 		LastMobName = "",
 		LastFarmCFrame = nil,
+		CombatAnchorCf = nil,
+		CombatAnchorUntil = 0,
 		LastInstantPrepareAt = 0,
 		SpawnPointCache = {},
 		LastFarmLabel = "Last Spot",
@@ -8701,6 +10257,9 @@ local NavController = {
 		LastNpcSeekAt = -10,
 		WaitSpotIsNpc = false,
 		LastWaitRefineAt = -10,
+		DiscoveredMobContainers = {},
+		LastBroadMobScanAt = -10,
+		LastReseekAt = -10,
 		Stopped = false,
 		RefreshFns = {},
 		LedGradients = {},
@@ -8762,19 +10321,80 @@ function NavController:GetCharacterRoot()
 	return character, character:FindFirstChild("HumanoidRootPart")
 end
 
+local MOB_SCAN_IGNORED = {
+	allnpc = true,
+	playercharacters = true,
+	effects = true,
+	terrain = true,
+	camera = true,
+	lighting = true,
+	debris = true,
+	map = true,
+	weather = true,
+	projectiles = true,
+}
+
+function NavController:GetMobRoot(model)
+	if not model or not model.Parent or not model:IsA("Model") then
+		return nil
+	end
+	local hrp = model:FindFirstChild("HumanoidRootPart")
+	if hrp and hrp:IsA("BasePart") then
+		return hrp
+	end
+	local pp = model.PrimaryPart
+	if pp and pp:IsA("BasePart") then
+		return pp
+	end
+	for _, partName in ipairs({ "UpperTorso", "Torso", "Head", "RootPart", "Root", "Hitbox" }) do
+		local p = model:FindFirstChild(partName)
+		if p and p:IsA("BasePart") then
+			return p
+		end
+	end
+	local deepHrp = model:FindFirstChild("HumanoidRootPart", true)
+	if deepHrp and deepHrp:IsA("BasePart") then
+		return deepHrp
+	end
+	return model:FindFirstChildWhichIsA("BasePart") or model:FindFirstChildWhichIsA("BasePart", true)
+end
+
 function NavController:IsValidNpc(model)
-	if not model or not model:IsA("Model") or model == self.LocalPlayer.Character then
+	if not model or not model.Parent or not model:IsA("Model") or model == self.LocalPlayer.Character then
 		return false
 	end
 	if Players:GetPlayerFromCharacter(model) then
 		return false
 	end
-	local humanoid = model:FindFirstChildOfClass("Humanoid")
-	local root = model:FindFirstChild("HumanoidRootPart")
-	if not humanoid or not root or not root:IsA("BasePart") then
+	local allNpc = workspace:FindFirstChild("AllNPC")
+	if allNpc and model:IsDescendantOf(allNpc) then
 		return false
 	end
-	return humanoid.Health > 0
+	local humanoid = model:FindFirstChildOfClass("Humanoid") or model:FindFirstChildWhichIsA("Humanoid", true)
+	if not humanoid then
+		return false
+	end
+	if string.find(string.lower(humanoid.Name), "fake", 1, true) then
+		return false
+	end
+	if humanoid.Health <= 0 or humanoid.MaxHealth <= 0 or humanoid.MaxHealth >= 1e12 or humanoid.Health ~= humanoid.Health then
+		return false
+	end
+	if model:FindFirstChildWhichIsA("ProximityPrompt", true) or model:FindFirstChildWhichIsA("ClickDetector", true) then
+		return false
+	end
+	local root = self:GetMobRoot(model)
+	if not root or not root:IsA("BasePart") then
+		return false
+	end
+	local p = root.Position
+	if p.X ~= p.X or p.Y ~= p.Y or p.Z ~= p.Z then
+		return false
+	end
+	if math.abs(p.X) > 35000 or math.abs(p.Z) > 35000 or p.Y < -250 or p.Y > 15000 then
+		return false
+	end
+	return true
 end
 
 local function stripLevelTag(name)
@@ -8785,7 +10405,11 @@ end
 
 local function extractLevelTag(name)
 	local num = string.match(tostring(name or ""), "%[%D*(%d+)%D*%]")
-	return tonumber(num)
+	if num then
+		return tonumber(num)
+	end
+	local lv2 = string.match(tostring(name or ""), "[Ll][Vv]%.?%s*(%d+)")
+	return lv2 and tonumber(lv2) or nil
 end
 
 local function stripLeadingThe(cleanLow)
@@ -8793,21 +10417,63 @@ local function stripLeadingThe(cleanLow)
 	return res
 end
 
-function NavController:CollectMonsterModels()
+local function getMobBillboardInfo(model)
+	local bestClean, bestLvl = "", nil
+	for _, desc in ipairs(model:GetDescendants()) do
+		if desc:IsA("BillboardGui") then
+			for _, lbl in ipairs(desc:GetDescendants()) do
+				if lbl:IsA("TextLabel") then
+					local raw = stripRichTags(lbl.Text)
+					if raw ~= "" and #raw <= 80 then
+						local lv = extractLevelTag(raw)
+						if lv and not bestLvl then
+							bestLvl = lv
+						end
+						local cl = string.lower(stripLevelTag(raw))
+						if cl ~= "" and not string.match(cl, "^%d") and bestClean == "" then
+							bestClean = cl
+						end
+						if bestLvl and bestClean ~= "" then
+							return bestClean, bestLvl
+						end
+					end
+				end
+			end
+		end
+	end
+	return bestClean, bestLvl
+end
+
+function NavController:CollectMonsterModels(includeBroadWorkspace)
 	local models = {}
 	local seen = {}
-	local function addFolders(container, depth)
-		if not container or not container.Parent or depth > 4 then
+	local function addContainer(container, depth)
+		if not container or not container.Parent or depth > 5 then
 			return
 		end
 		for _, obj in ipairs(container:GetChildren()) do
 			if obj:IsA("Model") then
-				if not seen[obj] then
-					seen[obj] = true
-					table.insert(models, obj)
+				if not Players:GetPlayerFromCharacter(obj) then
+					local hasHum = obj:FindFirstChildOfClass("Humanoid") ~= nil
+					if hasHum then
+						if not seen[obj] then
+							seen[obj] = true
+							table.insert(models, obj)
+						end
+					else
+						if not seen[obj] then
+							seen[obj] = true
+							table.insert(models, obj)
+						end
+						if depth < 5 and not MOB_SCAN_IGNORED[string.lower(obj.Name)] then
+							addContainer(obj, depth + 1)
+						end
+					end
 				end
 			elseif obj:IsA("Folder") then
-				addFolders(obj, depth + 1)
+				if not MOB_SCAN_IGNORED[string.lower(obj.Name)] then
+					addContainer(obj, depth + 1)
+				end
 			end
 		end
 	end
@@ -8817,14 +10483,24 @@ function NavController:CollectMonsterModels()
 		folder = self:GetDefaultFolder()
 		self.Config.WorkspaceFolder = folder
 	end
+
 	local scannedRoots = {}
-	for _, rName in ipairs({ "Monster", "MOB", "Monsters", "Enemies" }) do
-		local r = workspace:FindFirstChild(rName)
-		if r and not scannedRoots[r] then
-			scannedRoots[r] = true
-			addFolders(r, 1)
+	local function tryRoot(inst)
+		if inst and inst.Parent and not scannedRoots[inst] then
+			scannedRoots[inst] = true
+			addContainer(inst, 1)
 		end
 	end
+
+	for _, rName in ipairs({
+		"Monster", "MOB", "Monsters", "Enemies",
+		"Boss", "Bosses", "GhostMonster", "SeaMonster",
+		"WorldBoss", "RaidBoss", "EventBoss", "SeaBoss",
+		"Characters", "Entities", "NPCs",
+	}) do
+		tryRoot(workspace:FindFirstChild(rName))
+	end
+
 	if folder and folder.Parent and not scannedRoots[folder] then
 		local alreadyChild = false
 		for r in pairs(scannedRoots) do
@@ -8834,28 +10510,83 @@ function NavController:CollectMonsterModels()
 			end
 		end
 		if not alreadyChild then
-			addFolders(folder, 1)
+			tryRoot(folder)
 		end
 	end
+
+	for container in pairs(self.State.DiscoveredMobContainers) do
+		if container and container.Parent and container:IsDescendantOf(workspace) then
+			tryRoot(container)
+		else
+			self.State.DiscoveredMobContainers[container] = nil
+		end
+	end
+
+	if includeBroadWorkspace then
+		local allNpc = workspace:FindFirstChild("AllNPC")
+		for _, obj in ipairs(workspace:GetChildren()) do
+			if obj ~= allNpc and not scannedRoots[obj] then
+				local low = string.lower(obj.Name)
+				if not MOB_SCAN_IGNORED[low] then
+					if obj:IsA("Model") then
+						if not Players:GetPlayerFromCharacter(obj) then
+							if obj:FindFirstChildOfClass("Humanoid") then
+								if not seen[obj] then
+									seen[obj] = true
+									table.insert(models, obj)
+								end
+							else
+								addContainer(obj, 3)
+							end
+						end
+					elseif obj:IsA("Folder") then
+						addContainer(obj, 3)
+					end
+				end
+			end
+		end
+	end
+
 	return models
 end
 
 function NavController:HasLiveMob(mobName)
 	local cleanTarget = string.lower(stripLevelTag(mobName))
+	local noTheTarget = stripLeadingThe(cleanTarget)
 	local normTarget = normalizeKey(cleanTarget)
+	local normNoTheTarget = normalizeKey(noTheTarget)
+	local strictMobLvl = extractLevelTag(mobName)
 	if cleanTarget == "" then
 		return false
 	end
-	local models = self:CollectMonsterModels()
+	local models = self:CollectMonsterModels(false)
 	for _, model in ipairs(models) do
 		if self:IsValidNpc(model) then
 			local mClean = string.lower(stripLevelTag(model.Name))
-			if mClean == cleanTarget or (normTarget ~= "" and normalizeKey(mClean) == normTarget) then
-				return true
+			local hum = model:FindFirstChildOfClass("Humanoid") or model:FindFirstChildWhichIsA("Humanoid", true)
+			local dRaw = (hum and type(hum.DisplayName) == "string") and hum.DisplayName or ""
+			local dClean = (dRaw ~= "") and string.lower(stripLevelTag(dRaw)) or ""
+			local mobLvl = extractLevelTag(model.Name) or extractLevelTag(dRaw) or tonumber(model:GetAttribute("Level"))
+			if not (strictMobLvl and mobLvl and mobLvl ~= strictMobLvl) then
+				if mClean == cleanTarget or dClean == cleanTarget
+					or (noTheTarget ~= "" and (stripLeadingThe(mClean) == noTheTarget or (dClean ~= "" and stripLeadingThe(dClean) == noTheTarget)))
+					or (normTarget ~= "" and (normalizeKey(mClean) == normTarget or (dClean ~= "" and normalizeKey(dClean) == normTarget)))
+					or (normNoTheTarget ~= "" and (normalizeKey(stripLeadingThe(mClean)) == normNoTheTarget or (dClean ~= "" and normalizeKey(stripLeadingThe(dClean)) == normNoTheTarget)))
+				then
+					return true
+				end
 			end
 		end
 	end
 	return false
+end
+
+function NavController:IsBossPresentRemotely(mobName)
+	if self:HasLiveMob(mobName) then
+		return true
+	end
+	local cf = self:FindStreamedOutMobCFrame(mobName, true)
+	return cf ~= nil
 end
 
 function NavController:GetMatchingMobs(mobName, forceRefresh)
@@ -8865,7 +10596,9 @@ function NavController:GetMatchingMobs(mobName, forceRefresh)
 	end
 
 	local cleanTarget = string.lower(stripLevelTag(mobName))
+	local noTheTarget = stripLeadingThe(cleanTarget)
 	local normTarget = normalizeKey(cleanTarget)
+	local normNoTheTarget = normalizeKey(noTheTarget)
 	local exactLower = string.lower(tostring(mobName or ""))
 
 	if self.Config.AutoQuestFarm and cleanTarget == "" and exactLower == "" then
@@ -8884,8 +10617,12 @@ function NavController:GetMatchingMobs(mobName, forceRefresh)
 		local alive = {}
 		for _, entry in ipairs(state.CachedMobs) do
 			if self:IsValidNpc(entry.Model) then
-				entry.Dist = (entry.Model.HumanoidRootPart.Position - root.Position).Magnitude
-				table.insert(alive, entry)
+				local mRoot = self:GetMobRoot(entry.Model)
+				if mRoot then
+					entry.Root = mRoot
+					entry.Dist = (mRoot.Position - root.Position).Magnitude
+					table.insert(alive, entry)
+				end
 			end
 		end
 		state.CachedMobs = alive
@@ -8896,65 +10633,117 @@ function NavController:GetMatchingMobs(mobName, forceRefresh)
 
 	local playerLvl = QuestManager.GetPlayerLevel(self.LocalPlayer)
 	local maxAllowedLvl = playerLvl + 60
-	local exactList = {}
-	local models = self:CollectMonsterModels()
+	local strictMobLvl = extractLevelTag(mobName)
+	local targetLvl = strictMobLvl or QuestManager.State.ActiveBoardLevel
+	local wantBoss = QuestManager.State.ActiveIsBoss == true
 
-	for _, model in ipairs(models) do
-		if self:IsValidNpc(model) then
-			local mLow = string.lower(model.Name)
-			local mClean = string.lower(stripLevelTag(model.Name))
-			local hum = model:FindFirstChildOfClass("Humanoid")
-			local dClean = (hum and type(hum.DisplayName) == "string" and hum.DisplayName ~= "")
-				and string.lower(stripLevelTag(hum.DisplayName))
-				or ""
-			local mobLvl = extractLevelTag(model.Name) or (hum and extractLevelTag(hum.DisplayName)) or tonumber(model:GetAttribute("Level"))
-
-			local levelOk = (not self.Config.AutoQuestFarm) or (cleanTarget ~= "") or (mobLvl == nil) or (mobLvl <= maxAllowedLvl)
-
-			if levelOk then
-				local noTheTarget = stripLeadingThe(cleanTarget)
-				local noTheModel = stripLeadingThe(mClean)
-				local noTheDisp = stripLeadingThe(dClean)
-				local isExact = (exactLower ~= "" and mLow == exactLower)
-					or (cleanTarget ~= "" and (mClean == cleanTarget or dClean == cleanTarget))
-					or (noTheTarget ~= "" and (noTheModel == noTheTarget or (noTheDisp ~= "" and noTheDisp == noTheTarget)))
-					or (normTarget ~= "" and (normalizeKey(mClean) == normTarget or (dClean ~= "" and normalizeKey(dClean) == normTarget)))
-					or (not self.Config.AutoQuestFarm and exactLower == "" and cleanTarget == "")
-
-				if isExact then
-					local dist = (model.HumanoidRootPart.Position - root.Position).Magnitude
-					if self.Config.AutoQuestFarm or dist <= self.Config.MaxSearchRadius then
-						table.insert(exactList, { Model = model, Dist = dist, Bucket = math.floor(dist * 0.5), Id = safeInstanceId(model) })
-					end
-				end
-			end
+	local function nameMatchesCandidate(cClean)
+		if cClean == "" then
+			return false
 		end
+		if cleanTarget ~= "" and cClean == cleanTarget then
+			return true
+		end
+		local noTheC = stripLeadingThe(cClean)
+		if noTheTarget ~= "" and noTheC == noTheTarget then
+			return true
+		end
+		local normC = normalizeKey(cClean)
+		if normTarget ~= "" and normC == normTarget then
+			return true
+		end
+		if normNoTheTarget ~= "" and normalizeKey(noTheC) == normNoTheTarget then
+			return true
+		end
+		return false
 	end
 
-	if #exactList == 0 and self.Config.AutoQuestFarm then
-		local targetLvl = extractLevelTag(mobName) or QuestManager.State.ActiveBoardLevel
-		if targetLvl then
-			local wantBoss = QuestManager.State.ActiveIsBoss == true
-			local lvlFallback = {}
-			for _, model in ipairs(models) do
-				if self:IsValidNpc(model) then
-					local hum = model:FindFirstChildOfClass("Humanoid")
-					local mobLvl = extractLevelTag(model.Name) or (hum and extractLevelTag(hum.DisplayName)) or tonumber(model:GetAttribute("Level"))
-					if mobLvl == targetLvl then
+	local function runMatchPass(models, allowBillboard)
+		local exactList = {}
+		local lvlPrimary = {}
+		local lvlSecondary = {}
+
+		for _, model in ipairs(models) do
+			if self:IsValidNpc(model) then
+				local mRoot = self:GetMobRoot(model)
+				if mRoot then
+					local mLow = string.lower(model.Name)
+					local mClean = string.lower(stripLevelTag(model.Name))
+					local hum = model:FindFirstChildOfClass("Humanoid") or model:FindFirstChildWhichIsA("Humanoid", true)
+					local dRaw = (hum and type(hum.DisplayName) == "string") and hum.DisplayName or ""
+					local dClean = (dRaw ~= "") and string.lower(stripLevelTag(dRaw)) or ""
+					local mobLvl = extractLevelTag(model.Name) or extractLevelTag(dRaw) or tonumber(model:GetAttribute("Level"))
+
+					local bbClean, bbLvl = "", nil
+					local isExact = (exactLower ~= "" and mLow == exactLower)
+						or nameMatchesCandidate(mClean)
+						or nameMatchesCandidate(dClean)
+						or (not self.Config.AutoQuestFarm and exactLower == "" and cleanTarget == "")
+
+					if not isExact and allowBillboard and self.Config.AutoQuestFarm then
+						bbClean, bbLvl = getMobBillboardInfo(model)
+						if bbLvl and not mobLvl then
+							mobLvl = bbLvl
+						end
+						if bbClean ~= "" and nameMatchesCandidate(bbClean) then
+							isExact = true
+						end
+					end
+
+					if self.Config.AutoQuestFarm and strictMobLvl and mobLvl and mobLvl ~= strictMobLvl then
+						isExact = false
+					end
+
+					local levelOk = (not self.Config.AutoQuestFarm) or (cleanTarget ~= "") or (mobLvl == nil) or (mobLvl <= maxAllowedLvl)
+					local dist = (mRoot.Position - root.Position).Magnitude
+
+					if levelOk and isExact then
+						if self.Config.AutoQuestFarm or dist <= self.Config.MaxSearchRadius then
+							table.insert(exactList, { Model = model, Root = mRoot, Dist = dist, Bucket = math.floor(dist * 0.5), Id = safeInstanceId(model) })
+						end
+					elseif self.Config.AutoQuestFarm and targetLvl and mobLvl == targetLvl then
 						local pName = model.Parent and string.lower(model.Parent.Name) or ""
-						local isBossFolder = (pName == "boss" or pName == "mob")
-						local dist = (model.HumanoidRootPart.Position - root.Position).Magnitude
-						local entry = { Model = model, Dist = dist, Bucket = math.floor(dist * 0.5), Id = safeInstanceId(model) }
+						local isBossFolder = (pName == "boss" or pName == "bosses" or pName == "mob" or string.find(pName, "boss", 1, true) ~= nil)
+						local entry = { Model = model, Root = mRoot, Dist = dist, Bucket = math.floor(dist * 0.5), Id = safeInstanceId(model) }
 						if (wantBoss and isBossFolder) or (not wantBoss and not isBossFolder) then
-							table.insert(exactList, entry)
-						elseif not wantBoss then
-							table.insert(lvlFallback, entry)
+							table.insert(lvlPrimary, entry)
+						else
+							table.insert(lvlSecondary, entry)
 						end
 					end
 				end
 			end
-			if #exactList == 0 and #lvlFallback > 0 then
-				exactList = lvlFallback
+		end
+
+		if #exactList > 0 then
+			return exactList
+		end
+		if #lvlPrimary > 0 then
+			return lvlPrimary
+		end
+		if #lvlSecondary > 0 then
+			return lvlSecondary
+		end
+		return {}
+	end
+
+	local models = self:CollectMonsterModels(false)
+	local exactList = runMatchPass(models, false)
+
+	-- Pass 2: if standard name/level scan returned 0, check overhead BillboardGui labels on collected models
+	if #exactList == 0 and self.Config.AutoQuestFarm and #models > 0 then
+		exactList = runMatchPass(models, true)
+	end
+
+	-- Pass 3: emergency workspace-wide discovery (rate-limited every 1.2s) if a mob/boss lives in an unexpected folder
+	if #exactList == 0 and (forceRefresh or (now - (state.LastBroadMobScanAt or -10)) >= 1.2) then
+		state.LastBroadMobScanAt = now
+		local broadModels = self:CollectMonsterModels(true)
+		exactList = runMatchPass(broadModels, true)
+		for _, entry in ipairs(exactList) do
+			local par = entry.Model and entry.Model.Parent
+			if par and par ~= workspace and par:IsDescendantOf(workspace) then
+				state.DiscoveredMobContainers[par] = true
 			end
 		end
 	end
@@ -9009,7 +10798,7 @@ local SEA3_MOB_COORDS = {
 	["spinosaurus"] = Vector3.new(-10612, 119, 10424),
 }
 
-function NavController:FindStreamedOutMobCFrame(mobName)
+function NavController:FindStreamedOutMobCFrame(mobName, requireAliveModel)
 	local cleanTarget = string.lower(stripLevelTag(mobName))
 	local noTheTarget = stripLeadingThe(cleanTarget)
 	local normTarget = normalizeKey(cleanTarget)
@@ -9018,22 +10807,23 @@ function NavController:FindStreamedOutMobCFrame(mobName)
 		return nil, nil
 	end
 
+	local minPosMag = requireAliveModel and 25 or 5
 	local wantBoss = QuestManager.State.ActiveIsBoss == true
 	local bestLvlCf, bestLvlName, bestLvlScore = nil, nil, -1
 
 	local function getObjCFrame(obj)
 		if obj:IsA("BasePart") then
-			if obj.Position.Magnitude > 5 then
+			if obj.Position.Magnitude > minPosMag then
 				return CFrame.new(obj.Position)
 			end
 			return nil
 		end
 		local hrp = obj:FindFirstChild("HumanoidRootPart") or obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart")
-		if hrp and hrp:IsA("BasePart") and hrp.Position.Magnitude > 5 then
+		if hrp and hrp:IsA("BasePart") and hrp.Position.Magnitude > minPosMag then
 			return CFrame.new(hrp.Position)
 		end
 		local ok, cf = pcall(obj.GetPivot, obj)
-		if ok and typeof(cf) == "CFrame" and cf.Position.Magnitude > 5 then
+		if ok and typeof(cf) == "CFrame" and cf.Position.Magnitude > minPosMag then
 			return CFrame.new(cf.Position)
 		end
 		return nil
@@ -9043,7 +10833,26 @@ function NavController:FindStreamedOutMobCFrame(mobName)
 		if not obj or obj == self.LocalPlayer.Character then
 			return nil, nil
 		end
-		if not (obj:IsA("Model") or obj:IsA("BasePart")) then
+		if requireAliveModel then
+			if not obj:IsA("Model") then
+				return nil, nil
+			end
+			local liveHum = obj:FindFirstChildOfClass("Humanoid") or obj:FindFirstChildWhichIsA("Humanoid", true)
+			if liveHum then
+				if liveHum.Health <= 0 or liveHum.MaxHealth <= 0 or liveHum.MaxHealth >= 1e12 or liveHum.Health ~= liveHum.Health then
+					return nil, nil
+				end
+			else
+				local hpAttr = obj:GetAttribute("Health") or obj:GetAttribute("HP")
+				if type(hpAttr) == "number" then
+					if hpAttr <= 0 or hpAttr >= 1e12 or hpAttr ~= hpAttr then
+						return nil, nil
+					end
+				else
+					return nil, nil
+				end
+			end
+		elseif not (obj:IsA("Model") or obj:IsA("BasePart")) then
 			return nil, nil
 		end
 		local mClean = string.lower(stripLevelTag(obj.Name))
@@ -9055,9 +10864,13 @@ function NavController:FindStreamedOutMobCFrame(mobName)
 		local noTheDisp = stripLeadingThe(dClean)
 		local mobLvl = extractLevelTag(obj.Name) or (dClean ~= "" and extractLevelTag(hum.DisplayName)) or tonumber(obj:GetAttribute("Level"))
 
+		local strictMobLvl = extractLevelTag(mobName)
 		local exactName = (cleanTarget ~= "" and (mClean == cleanTarget or dClean == cleanTarget))
 			or (noTheTarget ~= "" and (noTheModel == noTheTarget or (noTheDisp ~= "" and noTheDisp == noTheTarget)))
 			or (normTarget ~= "" and (normalizeKey(mClean) == normTarget or (dClean ~= "" and normalizeKey(dClean) == normTarget)))
+		if strictMobLvl and mobLvl and mobLvl ~= strictMobLvl then
+			exactName = false
+		end
 
 		if exactName then
 			local cf = getObjCFrame(obj)
@@ -9083,7 +10896,7 @@ function NavController:FindStreamedOutMobCFrame(mobName)
 	end
 
 	-- 1. Live Workspace monsters first (even if HumanoidRootPart hasn't streamed in yet)
-	for _, model in ipairs(self:CollectMonsterModels()) do
+	for _, model in ipairs(self:CollectMonsterModels(false)) do
 		local cf, nm = inspectCandidate(model)
 		if cf then
 			return cf, nm
@@ -9111,7 +10924,7 @@ function NavController:FindStreamedOutMobCFrame(mobName)
 		return nil, nil
 	end
 
-	for _, rName in ipairs({ "MOB", "Monster", "Monsters", "Enemies" }) do
+	for _, rName in ipairs({ "MOB", "Monster", "Monsters", "Enemies", "Boss", "Bosses", "GhostMonster", "SeaMonster" }) do
 		local r = ReplicatedStorage:FindFirstChild(rName)
 		if r then
 			local cf, nm = scanRs(r, 1)
@@ -9286,20 +11099,26 @@ function NavController:DoesModelMatchQuest(model, desiredMobName)
 		return true
 	end
 	local cleanTarget = string.lower(stripLevelTag(desiredMobName))
+	local noTheTarget = stripLeadingThe(cleanTarget)
 	local normTarget = normalizeKey(cleanTarget)
-	local targetLvl = extractLevelTag(desiredMobName) or QuestManager.State.ActiveBoardLevel
+	local normNoTheTarget = normalizeKey(noTheTarget)
+	local strictMobLvl = extractLevelTag(desiredMobName)
+	local targetLvl = strictMobLvl or QuestManager.State.ActiveBoardLevel
 	if cleanTarget == "" and not targetLvl then
 		return false
 	end
 
 	local mClean = string.lower(stripLevelTag(model.Name))
-	local hum = model:FindFirstChildOfClass("Humanoid")
-	local dClean = (hum and type(hum.DisplayName) == "string" and hum.DisplayName ~= "")
-		and string.lower(stripLevelTag(hum.DisplayName))
-		or ""
+	local hum = model:FindFirstChildOfClass("Humanoid") or model:FindFirstChildWhichIsA("Humanoid", true)
+	local dRaw = (hum and type(hum.DisplayName) == "string") and hum.DisplayName or ""
+	local dClean = (dRaw ~= "") and string.lower(stripLevelTag(dRaw)) or ""
+	local mobLvl = extractLevelTag(model.Name) or extractLevelTag(dRaw) or tonumber(model:GetAttribute("Level"))
+
+	if strictMobLvl and mobLvl and mobLvl ~= strictMobLvl then
+		return false
+	end
 
 	if cleanTarget ~= "" then
-		local noTheTarget = stripLeadingThe(cleanTarget)
 		if mClean == cleanTarget or dClean == cleanTarget then
 			return true
 		end
@@ -9309,18 +11128,30 @@ function NavController:DoesModelMatchQuest(model, desiredMobName)
 		if normTarget ~= "" and (normalizeKey(mClean) == normTarget or (dClean ~= "" and normalizeKey(dClean) == normTarget)) then
 			return true
 		end
+		if normNoTheTarget ~= "" and (normalizeKey(stripLeadingThe(mClean)) == normNoTheTarget or (dClean ~= "" and normalizeKey(stripLeadingThe(dClean)) == normNoTheTarget)) then
+			return true
+		end
 	end
 
-	if targetLvl then
-		local mobLvl = extractLevelTag(model.Name) or (dClean ~= "" and extractLevelTag(hum.DisplayName)) or tonumber(model:GetAttribute("Level"))
-		if mobLvl == targetLvl then
-			local wantBoss = QuestManager.State.ActiveIsBoss == true
-			local pName = model.Parent and string.lower(model.Parent.Name) or ""
-			local isBossFolder = (pName == "boss" or pName == "mob")
-			if (wantBoss and isBossFolder) or (not wantBoss) then
-				return true
-			end
+	if targetLvl and mobLvl == targetLvl then
+		return true
+	end
+
+	local bbClean, bbLvl = getMobBillboardInfo(model)
+	if strictMobLvl and bbLvl and bbLvl ~= strictMobLvl then
+		return false
+	end
+	if cleanTarget ~= "" and bbClean ~= "" then
+		if bbClean == cleanTarget
+			or (noTheTarget ~= "" and stripLeadingThe(bbClean) == noTheTarget)
+			or (normTarget ~= "" and normalizeKey(bbClean) == normTarget)
+			or (normNoTheTarget ~= "" and normalizeKey(stripLeadingThe(bbClean)) == normNoTheTarget)
+		then
+			return true
 		end
+	end
+	if targetLvl and bbLvl == targetLvl then
+		return true
 	end
 
 	return false
@@ -9338,11 +11169,15 @@ function NavController:SelectHopTarget(mobName, advanceHop)
 		return list[1].Model, list[1].Dist, list
 	end
 
-	local anchorPos = list[1].Model.HumanoidRootPart.Position
+	local anchorRoot = list[1].Root or self:GetMobRoot(list[1].Model)
+	local anchorPos = anchorRoot and anchorRoot.Position or nil
 	local localGroup = {}
-	for _, entry in ipairs(list) do
-		if (entry.Model.HumanoidRootPart.Position - anchorPos).Magnitude <= self.Config.HopRadius then
-			table.insert(localGroup, entry)
+	if anchorPos then
+		for _, entry in ipairs(list) do
+			local eRoot = entry.Root or self:GetMobRoot(entry.Model)
+			if eRoot and (eRoot.Position - anchorPos).Magnitude <= self.Config.HopRadius then
+				table.insert(localGroup, entry)
+			end
 		end
 	end
 	if #localGroup == 0 then
@@ -9400,6 +11235,8 @@ function NavController:SetHoverStabilizer(root, active)
 end
 
 function NavController:RestoreCollisions()
+	self.State.CombatAnchorCf = nil
+	self.State.CombatAnchorUntil = 0
 	local _, root = self:GetCharacterRoot()
 	self:SetHoverStabilizer(root, false)
 	for part, original in pairs(self.State.CollisionCache) do
@@ -9423,6 +11260,12 @@ function NavController:SetAutoBoss(value)
 			self:SetAutoSea2(false)
 			if self.State.RefreshFns.AutoSea2 then
 				self.State.RefreshFns.AutoSea2()
+			end
+		end
+		if Sea3Controller.Config.Enabled then
+			self:SetAutoSea3(false)
+			if self.State.RefreshFns.AutoSea3 then
+				self.State.RefreshFns.AutoSea3()
 			end
 		end
 		if self.Config.AutoQuestFarm then
@@ -9498,6 +11341,12 @@ function NavController:SetAutoRaid(value)
 			self:SetAutoSea2(false)
 			if self.State.RefreshFns.AutoSea2 then
 				self.State.RefreshFns.AutoSea2()
+			end
+		end
+		if Sea3Controller.Config.Enabled then
+			self:SetAutoSea3(false)
+			if self.State.RefreshFns.AutoSea3 then
+				self.State.RefreshFns.AutoSea3()
 			end
 		end
 		if self.Config.AutoQuestFarm then
@@ -9603,6 +11452,52 @@ function NavController:SetAutoSea2(value)
 	end
 end
 
+function NavController:SetAutoSea3(value)
+	Sea3Controller.Config.Enabled = value
+	if value then
+		if BossController.Config.Enabled then
+			self:SetAutoBoss(false)
+			if self.State.RefreshFns.AutoBoss then
+				self.State.RefreshFns.AutoBoss()
+			end
+		end
+		if RaidController.Config.Enabled then
+			self:SetAutoRaid(false)
+			if self.State.RefreshFns.AutoRaid then
+				self.State.RefreshFns.AutoRaid()
+			end
+		end
+		if Sea2Controller.Config.Enabled then
+			self:SetAutoSea2(false)
+			if self.State.RefreshFns.AutoSea2 then
+				self.State.RefreshFns.AutoSea2()
+			end
+		end
+		Sea3Controller.ResetState()
+		local sea = Sea2Controller.DetectCurrentSea()
+		if sea == 3 then
+			Sea3Controller.State.Status = "DA O SEA 3"
+		elseif sea ~= 2 then
+			Sea3Controller.State.Status = "CAN O SEA 2 (DANG O SEA " .. tostring(sea) .. ")"
+		else
+			local lvl = QuestManager.GetPlayerLevel(self.LocalPlayer)
+			if lvl < Sea3Controller.Config.MinLevel then
+				Sea3Controller.State.Status = string.format("CHO DU Lv.%d (Lv.%d)", Sea3Controller.Config.MinLevel, lvl)
+			else
+				Sea3Controller.State.Status = "KHOI DONG QUA SEA 3..."
+			end
+		end
+	else
+		Sea3Controller.ResetState()
+		ActionDispatcher.ClearAimLock()
+		TeleportManager.Cancel()
+		HitboxExpander.RestoreAll()
+		if not self.Config.Enabled and not self.Config.AutoQuestFarm then
+			self:RestoreCollisions()
+		end
+	end
+end
+
 function NavController:SetAutoQuestFarm(value)
 	self.Config.AutoQuestFarm = value
 	if value then
@@ -9620,6 +11515,9 @@ function NavController:SetAutoQuestFarm(value)
 		end
 		self.Config.Enabled = true
 		table.clear(QuestManager.State.Blacklist)
+		table.clear(QuestManager.State.BossRequireLiveCheck)
+		table.clear(QuestManager.State.BossLiveProbeAt)
+		table.clear(QuestManager.State.BossSkipPos)
 		table.clear(QuestManager.State.RemoteFails)
 		QuestManager.State.NextTakeAt = 0
 		QuestManager.State.LastStepAt = -10
@@ -9753,6 +11651,30 @@ function NavController:UpdateStatus()
 		return
 	end
 
+	if Sea3Controller.IsActive(self.LocalPlayer) then
+		local s3 = Sea3Controller.State
+		local lvl = QuestManager.GetPlayerLevel(self.LocalPlayer)
+		local heartTxt = s3.UnlockedSea3 and "DA HA KRAKEN" or (s3.HasHeartOfSea and "CO HEART" or (s3.AllMaterialsReady and "DU 6/6 NL" or "CHUA DU NL"))
+		label.Text = string.format(
+			"AUTO SEA 3: %s%s\nLv.%d | %s | Target: %s (%.1f) | Kraken: %d\n[%s] %s | %s (M1:%d Sk:%d)\nHaki: Buso %s | Ken %s",
+			s3.Status,
+			lockTag,
+			lvl,
+			heartTxt,
+			s3.CurrentTargetName,
+			state.Distance,
+			s3.KrakenCount,
+			act.DetectedPrefix,
+			act.DetectedWeapon,
+			act.LastAction,
+			act.M1InFlight,
+			act.SkillInFlight,
+			busoTxt,
+			kenTxt
+		)
+		return
+	end
+
 	if Sea2Controller.IsActive(self.LocalPlayer) then
 		local sState = Sea2Controller.State
 		local lvl = QuestManager.GetPlayerLevel(self.LocalPlayer)
@@ -9777,7 +11699,16 @@ function NavController:UpdateStatus()
 	end
 
 	local sea2Tag = ""
-	if Sea2Controller.Config.Enabled then
+	if Sea3Controller.Config.Enabled then
+		local curSea = Sea2Controller.DetectCurrentSea()
+		if curSea == 3 then
+			sea2Tag = " [SEA 3]"
+		elseif curSea == 2 then
+			sea2Tag = " [SEA3:WAIT Lv.4000]"
+		else
+			sea2Tag = " [SEA3:CAN SEA 2]"
+		end
+	elseif Sea2Controller.Config.Enabled then
 		local curSea = Sea2Controller.DetectCurrentSea()
 		if curSea ~= 1 then
 			sea2Tag = " [SEA " .. tostring(curSea) .. "]"
@@ -9787,7 +11718,8 @@ function NavController:UpdateStatus()
 	end
 
 	local targetName = state.Target and state.Target.Name or "none"
-	local stageText = (TeleportManager.State.Active and ("TP -> " .. TeleportManager.State.Label) or QuestManager.State.Stage) .. sea2Tag
+	local tpPrefix = (TeleportManager.State.Phase == "GLIDE") and "GLIDE -> " or "TP -> "
+	local stageText = (TeleportManager.State.Active and (tpPrefix .. TeleportManager.State.Label) or QuestManager.State.Stage) .. sea2Tag
 	local qName = QuestManager.State.TargetMobName or (QuestManager.State.CurrentQuest and QuestManager.State.CurrentQuest.QuestName) or "-"
 	label.Text = string.format(
 		"Stage: %s%s | Target: %s (%.1f)\nWant: %s (Lv.%d) | Mobs: %d (#%d)\nTimer: Sea %s | DK %s | Evt %s%s\n[%s] %s | %s (M1:%d Sk:%d)\nHaki: Buso %s | Ken: %s",
@@ -10230,7 +12162,7 @@ function NavController:BuildUI()
 		Size = UDim2.new(1, -85, 1, 0),
 		Position = UDim2.fromOffset(10, 0),
 		BackgroundTransparency = 1,
-		Text = "ZAIBEOCUTO x TRAIANIMEIRL v5.83",
+		Text = "ZAIBEOCUTO x TRAIANIMEIRL v6.05",
 		TextColor3 = Color3.fromRGB(235, 180, 50),
 		TextSize = 12,
 		TextTruncate = Enum.TextTruncate.AtEnd,
@@ -10598,6 +12530,11 @@ function NavController:BuildUI()
 		function(v) self:SetAutoSea2(v) end,
 		Color3.fromRGB(35, 115, 175)
 	)
+	self:AddToggle(content, _vn("AUTO QUA SEA 3 (~C4~90~E1~BB~A7 Lv.4000)"), 18, "AutoSea3",
+		function() return Sea3Controller.Config.Enabled end,
+		function(v) self:SetAutoSea3(v) end,
+		Color3.fromRGB(25, 135, 145)
+	)
 	self:AddToggle(content, "Auto Farm (Top Hover)", 18, "Enabled",
 		function() return self.Config.Enabled end,
 		function(v) self:SetEnabled(v) end
@@ -10745,6 +12682,8 @@ function NavController:OnHeartbeat(dt)
 			RaidController.Step(self, dt, character, root)
 		elseif BossController.Config.Enabled then
 			BossController.Step(self, dt, character, root)
+		elseif Sea3Controller.IsActive(self.LocalPlayer) then
+			Sea3Controller.Step(self, dt, character, root)
 		elseif Sea2Controller.IsActive(self.LocalPlayer) then
 			Sea2Controller.Step(self, dt, character, root)
 		end
@@ -10762,9 +12701,9 @@ function NavController:OnHeartbeat(dt)
 			if state.TravelMobKey ~= "" and liveClean ~= "" and liveClean ~= state.TravelMobKey then
 				state.TravelMobKey = ""
 				TeleportManager.Cancel()
-			elseif liveMobName then
+			elseif liveMobName and TeleportManager.State.Phase == "GLIDE" then
 				local foundDuringTp = self:GetMatchingMobs(liveMobName)
-				if #foundDuringTp > 0 then
+				if #foundDuringTp > 0 and foundDuringTp[1].Dist and foundDuringTp[1].Dist <= 120 then
 					state.TravelMobKey = ""
 					TeleportManager.Cancel()
 				else
@@ -10788,6 +12727,11 @@ function NavController:OnHeartbeat(dt)
 		return
 	end
 
+	if Sea3Controller.IsActive(self.LocalPlayer) then
+		Sea3Controller.Step(self, dt, character, root)
+		return
+	end
+
 	if Sea2Controller.IsActive(self.LocalPlayer) then
 		Sea2Controller.Step(self, dt, character, root)
 		return
@@ -10803,6 +12747,9 @@ function NavController:OnHeartbeat(dt)
 	end
 
 	if not config.Enabled then
+		if config.AutoQuestFarm then
+			QuestManager.State.Stage = "AutoFarm:OFF"
+		end
 		return
 	end
 
@@ -10826,7 +12773,8 @@ function NavController:OnHeartbeat(dt)
 	if targetLocked then
 		allMatching = self:GetMatchingMobs(desiredMobName)
 		state.CandidateCount = #allMatching
-		state.Distance = (state.Target.HumanoidRootPart.Position - root.Position).Magnitude
+		local lockedRoot = self:GetMobRoot(state.Target)
+		state.Distance = lockedRoot and (lockedRoot.Position - root.Position).Magnitude or 0
 	else
 		state.HopTimer = state.HopTimer + dt
 		local canAdvance = (state.HopTimer >= config.HopInterval)
@@ -10849,9 +12797,9 @@ function NavController:OnHeartbeat(dt)
 	end
 
 	local target = state.Target
-	if target and self:IsValidNpc(target) then
+	local targetRoot = (target and self:IsValidNpc(target)) and self:GetMobRoot(target) or nil
+	if target and targetRoot then
 		state.NoMobSince = 0
-		local targetRoot = target.HumanoidRootPart
 		local cleanName = string.lower(stripLevelTag(target.Name))
 		state.LastMobPos = targetRoot.Position
 		state.LastMobName = cleanName
@@ -10867,7 +12815,7 @@ function NavController:OnHeartbeat(dt)
 		local hoverPos = targetRoot.Position + Vector3.new(0, config.HeightOffset, 0)
 		local goal
 		if isCastingSkill and (targetRoot.Position - hoverPos).Magnitude > 0.05 then
-			goal = CFrame.lookAt(hoverPos, targetRoot.Position)
+			goal = safeHoverLookAt(hoverPos, targetRoot.Position)
 		else
 			goal = CFrame.new(hoverPos) * CFrame.Angles(math.rad(-90), 0, 0)
 		end
@@ -10876,19 +12824,35 @@ function NavController:OnHeartbeat(dt)
 		state.LastFarmLabel = stripLevelTag(target.Name)
 
 		local distToGoal = (goal.Position - root.Position).Magnitude
-		if distToGoal > 35 then
-			if distToGoal > 180 and (now - (state.LastInstantPrepareAt or 0)) >= 0.75 then
-				state.LastInstantPrepareAt = now
-				notifyTeleportPrepare(goal.Position)
-			end
-			local flySpeed = (distToGoal > TeleportManager.Config.LongRangeThreshold)
-				and TeleportManager.Config.LongRangeSpeed
-				or TeleportManager.Config.Speed
-			local step = math.min(distToGoal, flySpeed * math.min(dt, 0.05))
-			root.CFrame = CFrame.new(root.Position + (goal.Position - root.Position).Unit * step) * goal.Rotation
+		local wasFightingHere = state.CombatAnchorCf ~= nil
+			and now < (state.CombatAnchorUntil or 0)
+			and (goal.Position - state.CombatAnchorCf.Position).Magnitude <= 85
+
+		if distToGoal > TeleportManager.Config.InstantTpMinDist and not wasFightingHere then
+			state.CombatAnchorCf = nil
+			state.CombatAnchorUntil = 0
+			state.TravelMobKey = cleanName
+			QuestManager.State.Stage = "SafeTP->Mob"
+			TeleportManager.ToCFrame(goal, stripLevelTag(target.Name), false)
+			return
+		elseif wasFightingHere and distToGoal > 45 then
+			-- Instant anti-fling snapback: skill/knockback launched us out to sea while fighting this mob!
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.AssemblyAngularVelocity = Vector3.zero
+			root.CFrame = goal
+			state.CombatAnchorCf = goal
+			state.CombatAnchorUntil = now + 0.50
+		elseif distToGoal > 35 then
+			TeleportManager.StepShortMove(dt, root, goal)
+			state.CombatAnchorCf = goal
+			state.CombatAnchorUntil = now + 0.50
 		else
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.AssemblyAngularVelocity = Vector3.zero
 			local alpha = 1 - (1 - math.clamp(config.SmoothAlpha, 0.01, 1)) ^ (dt * 60)
 			root.CFrame = root.CFrame:Lerp(goal, math.clamp(alpha, 0, 1))
+			state.CombatAnchorCf = goal
+			state.CombatAnchorUntil = now + 0.50
 		end
 
 		state.Distance = (targetRoot.Position - root.Position).Magnitude
@@ -10973,6 +12937,28 @@ function NavController:OnHeartbeat(dt)
 					end
 				end
 			end
+		elseif config.AutoQuestFarm and state.LastMobPos and not TeleportManager.State.Active then
+			-- Wide-island recovery: if stuck at 0 mob for >= 6s at an old LastMobPos, re-scan ReplicatedStorage/Workspace for mobs on the other side of the island
+			local waitElapsedSeek = (state.NoMobSince > 0) and (now - state.NoMobSince) or 0
+			if waitElapsedSeek >= 6.0 and (now - (state.LastReseekAt or -10)) >= 3.5 then
+				state.LastReseekAt = now
+				local newCf, newLabel = self:FindStreamedOutMobCFrame(desiredMobName)
+				if newCf and (newCf.Position - state.LastMobPos).Magnitude > 75 then
+					state.LastMobPos = newCf.Position
+					if desiredClean ~= "" then
+						state.SpawnPointCache[desiredClean] = newCf
+					end
+					local hoverCf = CFrame.new(newCf.Position + Vector3.new(0, config.SafeHoverOffset, 0)) * CFrame.Angles(math.rad(-90), 0, 0)
+					state.LastFarmCFrame = hoverCf
+					state.LastFarmLabel = newLabel or "MobSpot"
+					if (hoverCf.Position - root.Position).Magnitude > 60 then
+						state.TravelMobKey = desiredClean
+						QuestManager.State.Stage = "FastFly->Mob"
+						TeleportManager.ToCFrame(hoverCf, newLabel or "MobSpot", false)
+						return
+					end
+				end
+			end
 		end
 
 		if config.AutoQuestFarm then
@@ -10982,12 +12968,30 @@ function NavController:OnHeartbeat(dt)
 				-- Unsummoned/unfindable boss (no spawn point) -> skip after 8s; dead boss waiting respawn -> skip after 25s
 				local bossTimeout = (state.LastMobPos == nil) and 8 or 25
 				if waitElapsed >= bossTimeout then
-					local banSec = (state.LastMobPos == nil) and 90 or 60
-					QuestManager.BlacklistActiveBoss(self.LocalPlayer, desiredMobName, banSec)
+					local bossRefPos = state.LastMobPos or root.Position
+					local banSec = (state.LastMobPos == nil) and 180 or 75
+					-- Check if the fallback quest below this Boss is on a different island (> 1200 studs away) -> use 180s ban to prevent cross-island bounce
+					local curLvl = QuestManager.State.LastKnownLevel
+					local recs = QuestManager.LoadFromModule()
+					local fbRec = nil
+					local curQName = QuestManager.State.CurrentQuest and QuestManager.State.CurrentQuest.QuestName or nil
+					for _, rec in ipairs(recs) do
+						if rec.Level <= curLvl and rec.QuestName ~= curQName and not rec.IsBoss then
+							fbRec = rec
+						end
+					end
+					if fbRec and bossRefPos then
+						local fbCf = self:FindMobWaitCFrame(fbRec.MobName, fbRec, curLvl)
+						if fbCf and (fbCf.Position - bossRefPos).Magnitude > 1200 then
+							banSec = 180
+						end
+					end
+					QuestManager.BlacklistActiveBoss(self.LocalPlayer, desiredMobName, banSec, bossRefPos)
 					state.NoMobSince = 0
 					state.LastMobPos = nil
 					state.LastMobName = ""
 					state.LastFarmCFrame = nil
+					state.WaitSpotIsNpc = false
 					QuestManager.State.Stage = "SkipMissingBoss"
 					return
 				end
@@ -11000,12 +13004,12 @@ function NavController:OnHeartbeat(dt)
 				* CFrame.new(0, config.SafeHoverOffset, 0)
 				* CFrame.Angles(math.rad(-90), 0, 0)
 			local distToSafe = (safeGoal.Position - root.Position).Magnitude
-			if distToSafe > 35 then
-				local flySpeed = (distToSafe > TeleportManager.Config.LongRangeThreshold)
-					and TeleportManager.Config.LongRangeSpeed
-					or TeleportManager.Config.Speed
-				local step = math.min(distToSafe, flySpeed * math.min(dt, 0.05))
-				root.CFrame = CFrame.new(root.Position + (safeGoal.Position - root.Position).Unit * step) * safeGoal.Rotation
+			if distToSafe > TeleportManager.Config.InstantTpMinDist then
+				state.TravelMobKey = desiredClean
+				TeleportManager.ToCFrame(safeGoal, state.LastFarmLabel or "Spawn", false)
+				return
+			elseif distToSafe > 35 then
+				TeleportManager.StepShortMove(dt, root, safeGoal)
 			else
 				local alpha = 1 - (1 - math.clamp(config.SmoothAlpha, 0.01, 1)) ^ (dt * 60)
 				root.CFrame = root.CFrame:Lerp(safeGoal, math.clamp(alpha, 0, 1))
@@ -11057,6 +13061,7 @@ function NavController:OnStepped()
 		or (RaidController.Config.Enabled and RaidController.State.InArena and not RaidController.State.PostWinResetting)
 		or (BossController.Config.Enabled and BossController.NeedsHover())
 		or (Sea2Controller.IsActive(self.LocalPlayer) and Sea2Controller.NeedsHover())
+		or (Sea3Controller.IsActive(self.LocalPlayer) and Sea3Controller.NeedsHover())
 
 	if not needNoclip then
 		if next(self.State.CollisionCache) ~= nil or self.State.HoverBV ~= nil then
@@ -11088,6 +13093,36 @@ function NavController:OnStepped()
 
 	if root then
 		self:SetHoverStabilizer(root, true)
+		-- Strip foreign skill/knockback movers (e.g. Erebus/dash BodyVelocity/LinearVelocity/BodyPosition) that fling the character 100k studs into the ocean
+		for _, child in ipairs(root:GetChildren()) do
+			if child.Name ~= "ZxT_HoverHold" then
+				if child:IsA("BodyVelocity")
+					or child:IsA("LinearVelocity")
+					or child:IsA("BodyPosition")
+					or child:IsA("AlignPosition")
+					or child:IsA("VectorForce")
+					or child:IsA("BodyForce")
+					or child:IsA("BodyThrust")
+				then
+					pcall(child.Destroy, child)
+				end
+			end
+		end
+		local hum = character:FindFirstChildOfClass("Humanoid")
+		if hum then
+			if hum.Sit then hum.Sit = false end
+			if hum.PlatformStand then hum.PlatformStand = false end
+		end
+		-- Pre-physics anti-fling clamp: if a skill or physics glitch launches us away from our active combat anchor, snap back immediately
+		local anchor = self.State.CombatAnchorCf
+		if anchor and os.clock() < (self.State.CombatAnchorUntil or 0) and not TeleportManager.State.Active then
+			local rPos = root.Position
+			local drifted = (rPos - anchor.Position).Magnitude > 50
+			local outOfBounds = (rPos.X ~= rPos.X) or (math.abs(rPos.X) > 35000) or (math.abs(rPos.Z) > 35000) or (rPos.Y < -200) or (rPos.Y > 15000)
+			if drifted or outOfBounds then
+				root.CFrame = anchor
+			end
+		end
 		root.AssemblyLinearVelocity = Vector3.zero
 		root.AssemblyAngularVelocity = Vector3.zero
 	end
